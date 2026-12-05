@@ -284,6 +284,60 @@ h.run_test('edit_overlay_follows_notebook_viewport', function()
   h.exit_cell()
 end)
 
+h.run_test('return_to_notebook_split_finishes_pending_edit', function()
+  local path = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile(vim.fn.readfile(h.fixture_path('three_cells.ipynb'), 'b'), path, 'b')
+  local state = h.open_notebook_path(path)
+  local destination = vim.api.nvim_get_current_win()
+  vim.cmd('vsplit')
+  h.enter_cell(2)
+  local edit = state.edit_state
+  local lines = { 'x = 4', 'y = 5', 'print(x + y)' }
+  vim.api.nvim_buf_set_lines(edit.buf, 0, -1, false, lines)
+  -- Switch before TextChanged can run.
+  vim.api.nvim_set_current_win(destination)
+  h.assert_true(state.edit_state == nil, 'Entering another view of this notebook should end the edit')
+  h.assert_false(vim.api.nvim_win_is_valid(edit.win), 'The edit float should close')
+  h.assert_false(vim.bo[state.facade_buf].modifiable, 'The notebook should be locked')
+  h.assert_eq(vim.api.nvim_get_current_win(), destination, 'Keep focus in the selected split')
+  local expected = table.concat(lines, '\n')
+  h.assert_eq(table.concat(vim.api.nvim_buf_get_lines(state.shadow_buf, edit.start_line,
+    edit.start_line + #lines, false), '\n'), expected, 'Shadow should include the pending edit')
+  vim.cmd.write()
+  -- Let Neovim finish LSP detach callbacks before wiping their buffers.
+  for _, client in ipairs(vim.lsp.get_clients({ bufnr = state.shadow_buf })) do
+    client:stop(true)
+  end
+  vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = state.shadow_buf }) == 0 end)
+  vim.api.nvim_buf_delete(state.facade_buf, { force = true })
+  local reopened = h.open_notebook_path(path)
+  h.assert_eq(reopened.cells[2].source, expected, 'Save and reopen should preserve the entire cell')
+  h.assert_eq(reopened.cells[3].source, '# Cell 3\nc = 3', 'Following cell should remain intact')
+
+  -- The reopened notebook can reuse its hidden edit buffer and mappings.
+  vim.cmd('vsplit')
+  local origin = vim.api.nvim_get_current_win()
+  h.enter_cell(2)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'mx', false)
+  h.assert_true(reopened.edit_state == nil, 'Escape should finish the current edit')
+  h.assert_eq(vim.api.nvim_get_current_win(), origin, 'Escape should return to the originating split')
+end)
+
+h.run_test('hover_focus_preserves_edit_until_return_to_parent', function()
+  local state = h.open_notebook('three_cells.ipynb')
+  h.enter_cell(1)
+  local edit = state.edit_state
+  local undo_before = vim.api.nvim_buf_call(state.facade_buf, vim.fn.undotree).seq_last
+  local _, hover = vim.lsp.util.open_floating_preview({ 'Cell documentation' }, 'markdown', {})
+  vim.api.nvim_set_current_win(hover)
+  vim.wait(30)
+  h.assert_true(state.edit_state == edit, 'A focused hover should keep the edit active')
+  vim.api.nvim_set_current_win(edit.parent_win)
+  h.assert_true(state.edit_state == nil, 'Returning to the parent should end the edit')
+  h.assert_eq(vim.api.nvim_buf_call(state.facade_buf, vim.fn.undotree).seq_last, undo_before,
+    'Leaving an unchanged cell should preserve undo history')
+end)
+
 --------------------------------------------------------------------------------
 -- Test: Edit overlay width tracks parent window resizing
 -- Creating a split shrinks the parent notebook window.
@@ -291,6 +345,7 @@ end)
 --------------------------------------------------------------------------------
 h.run_test('edit_overlay_resizes_with_parent_window', function()
   h.open_notebook('mixed.ipynb')
+  vim.cmd('vsplit')
   h.enter_cell(1)
 
   local state = h.get_state()
@@ -298,8 +353,8 @@ h.run_test('edit_overlay_resizes_with_parent_window', function()
   local edit = state.edit_state
   local initial_width = vim.api.nvim_win_get_config(edit.win).width
 
-  vim.api.nvim_set_current_win(edit.parent_win)
-  vim.cmd('vsplit')
+  vim.api.nvim_win_set_width(edit.parent_win, math.floor(initial_width / 2))
+  vim.api.nvim_exec_autocmds('WinResized', {})
 
   local resized = vim.wait(1000, function()
     local current_state = require('ipynb.state').get_by_facade(facade_buf)

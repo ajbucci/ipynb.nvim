@@ -163,8 +163,7 @@ local function refresh_edit_window(state, follow_parent_cursor)
   end
 
   if not vim.api.nvim_win_is_valid(edit.win) then
-    pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
-    state.edit_state = nil
+    M.close(state)
     return
   end
 
@@ -422,9 +421,9 @@ function M.open(state, mode)
   vim.bo[state.facade_buf].modifiable = true
 
   -- Setup real-time sync (once per buffer to preserve undo tracking state)
-  if not vim.b[buf].notebook_sync_attached then
+  if vim.b[buf].notebook_sync_attached ~= state.facade_buf then
     M.setup_sync(state, buf)
-    vim.b[buf].notebook_sync_attached = true
+    vim.b[buf].notebook_sync_attached = state.facade_buf
   end
 
   -- Setup cursor sync (uses augroup with clear=true, safe to call repeatedly)
@@ -432,9 +431,9 @@ function M.open(state, mode)
   M.setup_window_sync(state)
 
   -- Setup keymaps (once per buffer)
-  if not vim.b[buf].notebook_keymaps_set then
+  if vim.b[buf].notebook_keymaps_set ~= state.facade_buf then
     M.setup_edit_keymaps(state)
-    vim.b[buf].notebook_keymaps_set = true
+    vim.b[buf].notebook_keymaps_set = state.facade_buf
   end
 
   -- Fire LspAttach for code cells so user's LSP keymaps (gr, gd, K, etc.) get set up
@@ -507,160 +506,63 @@ function M.open(state, mode)
   -- mode == nil: stay in normal mode at cursor position
 end
 
----Setup real-time sync from edit buffer to facade and shadow
----Facade sync happens on InsertLeave for natural undo granularity (one undo per insert session)
----Shadow sync happens on every change for LSP responsiveness
----@param state NotebookState
----@param buf number The edit buffer to attach to
-function M.setup_sync(state, buf)
-  local group = vim.api.nvim_create_augroup('NotebookSync_' .. buf, { clear = true })
+-- TextChanged events can still be pending when focus moves or the float
+-- closes. Share the write path so the final change reaches all three copies.
+local function sync_pending_edit(state, edit)
+  local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
+  if tick == edit.last_changedtick then return false end
 
-  --- Helper to sync facade and update visuals
-  --- Called from InsertLeave and TextChanged; facade is modifiable during edit session
-  local function sync_facade()
-    if not vim.api.nvim_buf_is_valid(state.facade_buf) then
-      return
-    end
-
-    local edit = state.edit_state
-    if not edit then return end
-
-    local new_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-    local new_count = #new_lines
-    local old_line_count = edit.end_line - edit.start_line + 1
-    local line_count_changed = old_line_count ~= new_count
-
-    -- Sync to facade (one undo entry per call)
-    set_facade_lines(state.facade_buf, edit.start_line, edit.end_line + 1, new_lines)
-
-    -- Re-show diagnostics (nvim_buf_set_lines clears extmarks on modified lines)
-    require('ipynb.lsp').refresh_facade_diagnostics(state)
-
-    -- Update edit state
-    edit.end_line = edit.start_line + new_count - 1
-    refresh_edit_window(state)
-
-    -- Refresh markers and visuals if line count changed
-    if line_count_changed then
-      require('ipynb.cells').place_markers(state)
-      require('ipynb.visuals').render_all(state)
-
-      local images_mod = require('ipynb.images')
-      if images_mod.is_available() then
-        images_mod.sync_positions(state)
-      end
-    end
+  local lines = vim.api.nvim_buf_get_lines(edit.buf, 0, -1, false)
+  local old_end = edit.end_line + 1
+  local previous = vim.api.nvim_buf_get_lines(state.facade_buf, edit.start_line, old_end, false)
+  if vim.deep_equal(lines, previous) then
+    edit.last_changedtick = tick
+    return false
   end
 
-  -- Sync shadow buffer and facade on every change during insert mode
-  vim.api.nvim_create_autocmd('TextChangedI', {
+  local cell = state.cells[edit.cell_idx]
+  if edit.insert_synced then
+    vim.api.nvim_buf_call(state.facade_buf, function() pcall(vim.cmd.undojoin) end)
+  end
+  set_facade_lines(state.facade_buf, edit.start_line, old_end, lines)
+  require('ipynb.lsp').sync_shadow_region(state, edit.start_line, old_end, lines, cell.type)
+  cell.source = table.concat(lines, '\n')
+  edit.end_line = edit.start_line + #lines - 1
+  edit.last_changedtick = tick
+  return true
+end
+
+---Setup real-time sync from edit buffer to facade and shadow.
+function M.setup_sync(state, buf)
+  local group = vim.api.nvim_create_augroup('NotebookSync_' .. buf, { clear = true })
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave' }, {
     group = group,
     buffer = buf,
-    callback = function()
-      if state.skip_sync or not state.edit_state or state.edit_state.buf ~= buf then
-        return
+    callback = function(ev)
+      local edit = state.edit_state
+      if state.skip_sync or not edit or edit.buf ~= buf then return end
+      local old_end = edit.end_line
+      local changed = sync_pending_edit(state, edit)
+      if changed then
+        require('ipynb.lsp').refresh_facade_diagnostics(state)
+        refresh_edit_window(state)
+        if edit.end_line ~= old_end then
+          require('ipynb.cells').place_markers(state)
+          if ev.event ~= 'TextChangedI' then
+            require('ipynb.visuals').render_all(state)
+            local images = require('ipynb.images')
+            if images.is_available() then images.sync_positions(state) end
+          end
+        end
       end
-
-      local edit = state.edit_state --[[@as EditState]]
-      local cell = state.cells[edit.cell_idx]
-      if not cell then return end
-
-      -- Check changedtick to avoid spurious TextChangedI on insert mode entry
-      local current_tick = vim.api.nvim_buf_get_changedtick(buf)
-      if edit.last_changedtick and current_tick == edit.last_changedtick then
-        return
-      end
-      edit.last_changedtick = current_tick
-
-      local new_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-      local new_count = #new_lines
-      local old_line_count = edit.end_line - edit.start_line + 1
-      local line_count_changed = old_line_count ~= new_count
-
-      -- Update shadow buffer for LSP
-      require('ipynb.lsp').sync_shadow_region(state, edit.start_line, edit.end_line + 1, new_lines, cell.type)
-
-      -- Update cell source in state
-      cell.source = table.concat(new_lines, '\n')
-
-      -- Sync to facade buffer (so other cells shift and line numbers update)
-      -- Use undojoin to merge all changes during insert into one undo entry
-      if edit.insert_synced then
-        pcall(vim.cmd.undojoin)
-      end
-      set_facade_lines(state.facade_buf, edit.start_line, edit.end_line + 1, new_lines)
-      edit.insert_synced = true
-
-      -- Re-show diagnostics (nvim_buf_set_lines clears extmarks on modified lines)
-      require('ipynb.lsp').refresh_facade_diagnostics(state)
-
-      -- Update end_line before any other operations
-      edit.end_line = edit.start_line + new_count - 1
-      refresh_edit_window(state)
-
-      -- Update window height and markers if line count changed
-      if line_count_changed then
-        require('ipynb.cells').place_markers(state)
-      end
-    end,
-  })
-
-  -- Sync facade on InsertLeave and reset insert_synced flag
-  vim.api.nvim_create_autocmd('InsertLeave', {
-    group = group,
-    buffer = buf,
-    callback = function()
-      if state.skip_sync or not state.edit_state or state.edit_state.buf ~= buf then
-        return
-      end
-      local edit = state.edit_state --[[@as EditState]]
-      -- Only sync if TextChangedI actually fired (insert_synced == true means changes were made)
-      local had_changes = edit.insert_synced
-      -- Reset flag so next insert session gets fresh undo entry
-      edit.insert_synced = false
-      if had_changes then
-        sync_facade()
-        -- Force undo break on facade so next insert session creates a new undo block
+      if ev.event == 'TextChangedI' then
+        edit.insert_synced = edit.insert_synced or changed
+      elseif changed or edit.insert_synced then
+        edit.insert_synced = false
         vim.api.nvim_buf_call(state.facade_buf, function()
           vim.cmd('let &undolevels = &undolevels')
         end)
       end
-    end,
-  })
-
-  -- Also sync facade on TextChanged (normal mode changes like dd, p, etc.)
-  vim.api.nvim_create_autocmd('TextChanged', {
-    group = group,
-    buffer = buf,
-    callback = function()
-      if state.skip_sync or not state.edit_state or state.edit_state.buf ~= buf then
-        return
-      end
-
-      local edit = state.edit_state --[[@as EditState]]
-      local cell = state.cells[edit.cell_idx]
-      if not cell then return end
-
-      -- Check changedtick to avoid spurious TextChanged on buffer refresh (e.g., reopening cell)
-      local current_tick = vim.api.nvim_buf_get_changedtick(buf)
-      if edit.last_changedtick and current_tick == edit.last_changedtick then
-        return
-      end
-      edit.last_changedtick = current_tick
-
-      local new_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-
-      -- Update shadow for LSP
-      require('ipynb.lsp').sync_shadow_region(state, edit.start_line, edit.end_line + 1, new_lines, cell.type)
-      cell.source = table.concat(new_lines, '\n')
-
-      -- Sync facade
-      sync_facade()
-
-      -- Force undo break on facade so next change creates a new undo block
-      vim.api.nvim_buf_call(state.facade_buf, function()
-        vim.cmd('let &undolevels = &undolevels')
-      end)
     end,
   })
 end
@@ -756,6 +658,14 @@ function M.setup_window_sync(state)
       refresh_edit_window(state)
     end)
   end
+
+  vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter' }, {
+    group = group,
+    buffer = state.facade_buf,
+    callback = function()
+      if state.edit_state == edit then M.close(state) end
+    end,
+  })
 
   vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter' }, {
     group = group,
@@ -1100,33 +1010,22 @@ function M.close(state)
   end
 
   local edit = state.edit_state --[[@as EditState]]
-  local cell = state.cells[edit.cell_idx]
   local facade_valid = state.facade_buf and vim.api.nvim_buf_is_valid(state.facade_buf)
+  local return_to_parent = vim.api.nvim_get_current_win() == edit.win
 
-  -- Update cell content in state
-  if cell and vim.api.nvim_buf_is_valid(edit.buf) then
-    local lines = vim.api.nvim_buf_get_lines(edit.buf, 0, -1, false)
-    cell.source = table.concat(lines, '\n')
-    -- Clear modified flag - content is synced to facade
+  if facade_valid and vim.api.nvim_buf_is_valid(edit.buf) then
+    sync_pending_edit(state, edit)
     vim.bo[edit.buf].modified = false
   end
 
-  -- Close window (buffer persists due to bufhidden='hide')
+  -- Closing the float can itself fire WinEnter on the notebook.
+  state.edit_state = nil
+  pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
+  if facade_valid then vim.bo[state.facade_buf].modifiable = false end
   if vim.api.nvim_win_is_valid(edit.win) then
     vim.api.nvim_win_close(edit.win, true)
   end
-
-  -- Restore facade to non-modifiable
-  if facade_valid then
-    vim.bo[state.facade_buf].modifiable = false
-  end
-
-  state.edit_state = nil
-  pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
-
-  if not facade_valid then
-    return
-  end
+  if not facade_valid then return end
 
   -- Refresh facade markers and visuals
   local cells_mod = require('ipynb.cells')
@@ -1138,12 +1037,9 @@ function M.close(state)
   -- Refresh diagnostics on facade
   require('ipynb.lsp').refresh_facade_diagnostics(state)
 
-  -- Return focus to facade buffer
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    if vim.api.nvim_win_get_buf(win) == state.facade_buf then
-      vim.api.nvim_set_current_win(win)
-      break
-    end
+  if return_to_parent and vim.api.nvim_win_is_valid(edit.parent_win)
+      and vim.api.nvim_win_get_buf(edit.parent_win) == state.facade_buf then
+    vim.api.nvim_set_current_win(edit.parent_win)
   end
 end
 
