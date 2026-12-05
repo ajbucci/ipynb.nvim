@@ -116,59 +116,36 @@ local function sync_edit_window_chrome(parent_win, win, show_line_numbers)
   sync_edit_window_display_options(parent_win, win)
 end
 
----@param parent_win number
----@param show_line_numbers boolean
----@return number float_col
----@return number float_width
-local function get_edit_window_geometry(parent_win, show_line_numbers)
-  local win_width = vim.api.nvim_win_get_width(parent_win)
-  local wininfo = vim.fn.getwininfo(parent_win)[1] or {}
-  local textoff = wininfo.textoff or 0
+-- Intersect the cell with the notebook's text area. Both heights are in
+-- screen rows, including wrapped text and virtual output above the cell.
+local function edit_geometry(parent, start_line, end_line, show_numbers)
+  local view = vim.api.nvim_win_call(parent, vim.fn.winsaveview)
+  local info = vim.fn.getwininfo(parent)[1]
+  local top = view.topline - 1
+  local first = math.max(start_line, top)
+  if first > end_line then return end
 
-  if show_line_numbers then
-    return -textoff, math.max(win_width, 1)
+  local row = view.topfill
+  if first > top then
+    row = row + vim.api.nvim_win_text_height(parent, {
+      start_row = top, start_vcol = view.skipcol, end_row = first, end_vcol = 0,
+    }).all
   end
+  if row >= info.height then return end
 
-  return 0, math.max(win_width - textoff, 1)
-end
-
----Compute the display height for the edit overlay.
----When wrap is enabled, screen rows can exceed buffer line count.
----@param edit table The edit_state table
----@param line_count number Number of lines
----@return number
-local function get_edit_window_height(edit, line_count)
-  local height = math.max(line_count, 1)
-  if not vim.api.nvim_win_is_valid(edit.win) or not vim.wo[edit.win].wrap then
-    return height
+  local skipcol = first == top and view.skipcol or 0
+  local height = info.height - row
+  if end_line + 1 <= info.botline then
+    height = math.min(height, vim.api.nvim_win_text_height(parent, {
+      start_row = first, start_vcol = skipcol, end_row = end_line,
+    }).all)
   end
-
-  local ok, info = pcall(vim.api.nvim_win_text_height, edit.win, {
-    start_row = 0,
-    end_row = math.max(line_count - 1, 0),
-  })
-  if ok and info and info.all then
-    return math.max(info.all, 1)
-  end
-
-  return height
-end
-
----Update edit window height and reset view
----@param edit table The edit_state table
----@param line_count number Number of lines
-local function update_edit_window_height(edit, line_count)
-  if vim.api.nvim_win_is_valid(edit.win) then
-    vim.api.nvim_win_call(edit.win, function()
-      local view = vim.fn.winsaveview()
-      vim.api.nvim_win_set_height(edit.win, get_edit_window_height(edit, line_count))
-      -- Edit floats are sized to full cell content, so keep viewport anchored
-      -- to the first line. This avoids "o" from clipping the previous line
-      -- when a 1-line float grows and Neovim had scrolled topline to 2.
-      view.topline = 1
-      vim.fn.winrestview(view)
-    end)
-  end
+  local col = show_numbers and 0 or info.textoff
+  return {
+    relative = 'win', win = parent, row = row + info.winbar, col = col,
+    width = math.max(info.width - col, 1), height = math.max(height, 1),
+    anchor = 'NW', border = 'none', zindex = EDIT_ZINDEX,
+  }, { topline = first - start_line + 1, skipcol = skipcol, leftcol = view.leftcol }
 end
 
 ---@param edit_buf number
@@ -179,7 +156,7 @@ end
 
 ---Realign the edit overlay to its parent window or close it if detached.
 ---@param state NotebookState
-local function refresh_edit_window(state)
+local function refresh_edit_window(state, follow_parent_cursor)
   local edit = state.edit_state
   if not edit then
     return
@@ -202,23 +179,19 @@ local function refresh_edit_window(state)
   end
 
   local config = require('ipynb.config').get()
-  local float_col, float_width = get_edit_window_geometry(edit.parent_win, config.float.show_line_numbers)
-  local line_count = vim.api.nvim_buf_is_valid(edit.buf) and vim.api.nvim_buf_line_count(edit.buf) or 1
-
+  local geometry, view = edit_geometry(edit.parent_win, edit.start_line, edit.end_line, config.float.show_line_numbers)
+  if not geometry then
+    M.close(state)
+    return
+  end
   sync_edit_window_chrome(edit.parent_win, edit.win, config.float.show_line_numbers)
-  vim.api.nvim_win_set_config(edit.win, {
-    relative = 'win',
-    win = edit.parent_win,
-    bufpos = { edit.start_line, 0 },
-    row = 0,
-    col = float_col,
-    width = float_width,
-    height = math.max(line_count, 1),
-    anchor = 'NW',
-    border = 'none',
-    zindex = EDIT_ZINDEX,
-  })
-  update_edit_window_height(edit, line_count)
+  vim.api.nvim_win_set_config(edit.win, geometry)
+  if follow_parent_cursor then
+    local cursor = vim.api.nvim_win_get_cursor(edit.parent_win)
+    local line = math.max(1, math.min(cursor[1] - edit.start_line, vim.api.nvim_buf_line_count(edit.buf)))
+    vim.api.nvim_win_set_cursor(edit.win, { line, cursor[2] })
+  end
+  vim.api.nvim_win_call(edit.win, function() vim.fn.winrestview(view) end)
 end
 
 ---Get or create edit buffer for a cell
@@ -413,25 +386,17 @@ function M.open(state, mode)
   -- Get or create edit buffer for this cell
   local buf = get_or_create_edit_buf(cell, lines)
 
-  -- Height matches the cell content exactly
-  local height = math.max(#lines, 1)
-
-  -- Calculate position and width based on the parent window's current geometry
-  local float_col, float_width = get_edit_window_geometry(parent_win, config.float.show_line_numbers)
-
-  -- Open float anchored to cell position in buffer
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = 'win',
-    win = parent_win,
-    bufpos = { content_start, 0 }, -- 0-indexed line where content starts
-    row = 0,
-    col = float_col,
-    width = float_width,
-    height = height,
-    anchor = 'NW',
-    border = 'none', -- No border for seamless overlay
-    zindex = EDIT_ZINDEX,  -- Lower than default (50) so LSP floats appear on top
-  })
+  local geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
+  if not geometry then
+    -- Opening from a border at the very edge may leave no content visible.
+    local nearest = math.max(content_start, math.min(cursor_line, content_end))
+    vim.api.nvim_win_set_cursor(parent_win, { nearest + 1, 0 })
+    geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
+  end
+  if not geometry then return end
+  local win = vim.api.nvim_open_win(buf, true, geometry)
+  vim.wo[win].scrolloff = 0
+  vim.wo[win].smoothscroll = vim.wo[parent_win].smoothscroll
 
   -- Copy window settings from parent to match appearance
   sync_edit_window_chrome(parent_win, win, config.float.show_line_numbers)
@@ -447,7 +412,7 @@ function M.open(state, mode)
     end_line = content_end,
     last_changedtick = vim.api.nvim_buf_get_changedtick(buf),  -- Track for spurious TextChangedI detection
   }
-  refresh_edit_window(state)
+  refresh_edit_window(state, true)
 
   -- Re-render visuals to show active border (must be after edit_state is set)
   local visuals = require('ipynb.visuals')
@@ -716,7 +681,7 @@ function M.setup_cursor_sync(state)
     callback = function()
       -- Defer to let facade sync complete first (terminal paste can cause rapid events)
       vim.schedule(function()
-        if not state.edit_state then
+        if state.edit_state ~= edit then
           return
         end
         local current_edit = state.edit_state --[[@as EditState]]
@@ -736,7 +701,10 @@ function M.setup_cursor_sync(state)
         local facade_line = current_edit.start_line + edit_line -- start_line is 0-indexed, edit_line is 1-indexed
 
         -- Update facade cursor without changing focus
-        vim.api.nvim_win_set_cursor(current_edit.parent_win, { facade_line, edit_col })
+        if facade_line <= vim.api.nvim_buf_line_count(state.facade_buf) then
+          vim.api.nvim_win_set_cursor(current_edit.parent_win, { facade_line, edit_col })
+          refresh_edit_window(state)
+        end
       end)
     end,
   })
@@ -751,6 +719,35 @@ function M.setup_window_sync(state)
   local edit_buf = edit.buf
   local group = vim.api.nvim_create_augroup(edit_window_group_name(edit_buf), { clear = true })
 
+  local opts = { buffer = edit_buf, silent = true }
+  -- Scroll the notebook first. The edit buffer shows the resulting slice
+  -- of the cell, even when the mouse is over the floating window.
+  for _, direction in ipairs({ 'Up', 'Down' }) do
+    local scroll = direction == 'Up' and '<C-y>' or '<C-e>'
+    local wheel = '<ScrollWheel' .. direction .. '>'
+    local function scroll_parent(count)
+      if state.edit_state ~= edit or count == 0 then return end
+      local key = vim.api.nvim_replace_termcodes(scroll, true, false, true)
+      vim.api.nvim_win_call(edit.parent_win, function()
+        vim.cmd.normal({ args = { count .. key }, bang = true })
+      end)
+      refresh_edit_window(state, true)
+    end
+    vim.keymap.set({ 'n', 'x' }, scroll, function() scroll_parent(vim.v.count1) end, opts)
+    vim.keymap.set({ 'n', 'i', 'x' }, wheel, function()
+      local target = vim.fn.getmousepos().winid
+      if target ~= edit.win and target ~= edit.parent_win then
+        return wheel
+      end
+      local rows = tonumber(vim.o.mousescroll:match('ver:(%d+)')) or 3
+      local count = rows * vim.v.count1
+      vim.schedule(function()
+        if state.edit_state == edit then scroll_parent(count) end
+      end)
+      return ''
+    end, vim.tbl_extend('force', opts, { expr = true }))
+  end
+
   local function refresh_or_close()
     vim.schedule(function()
       if not state.edit_state or state.edit_state.buf ~= edit_buf then
@@ -763,6 +760,16 @@ function M.setup_window_sync(state)
   vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter' }, {
     group = group,
     callback = refresh_or_close,
+  })
+
+  vim.api.nvim_create_autocmd('WinScrolled', {
+    group = group,
+    callback = function()
+      if not vim.v.event[tostring(edit.parent_win)] then return end
+      vim.schedule(function()
+        if state.edit_state == edit then refresh_edit_window(state, true) end
+      end)
+    end,
   })
 
   -- Diagnostics can make an automatic sign column appear without resizing the

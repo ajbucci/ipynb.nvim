@@ -221,6 +221,69 @@ h.run_test('edit_overlay_matches_wrapped_height', function()
     string.format('Edit overlay height (%d) should match wrapped facade height (%d)', edit_height, facade_height))
 end)
 
+-- Open a tall cell with three rows visible, then scroll the notebook through
+-- it. Assert both the screen placement and which edit-buffer line is on top.
+h.run_test('edit_overlay_follows_notebook_viewport', function()
+  local state = h.open_notebook('three_cells.ipynb')
+  local parent = vim.api.nvim_get_current_win()
+  vim.wo[parent].scrolloff = 0
+  vim.wo[parent].foldenable = false
+  local height = vim.api.nvim_win_get_height(parent)
+  for cell = 1, 2 do
+    h.enter_cell(cell)
+    local lines = {}
+    for i = 1, height * 2 do lines[i] = ('x = %d'):format(i) end
+    local buf = state.edit_state.buf
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.api.nvim_exec_autocmds('TextChanged', { buffer = buf })
+    h.exit_cell()
+  end
+
+  local start = require('ipynb.cells').get_content_range(state, 2)
+  local topline = start + 1 - (height - 3)
+  vim.api.nvim_win_set_cursor(parent, { start + 1, 0 })
+  vim.fn.winrestview({ topline = topline })
+  vim.cmd.redraw()
+  local edit_mod = require('ipynb.edit')
+  edit_mod.open(state)
+  local edit = state.edit_state
+  local function top(win)
+    return vim.api.nvim_win_call(win, vim.fn.winsaveview).topline
+  end
+  local function check_geometry(row, rows, first_line)
+    local geometry = vim.api.nvim_win_get_config(edit.win)
+    h.assert_eq(geometry.row, row, 'Overlay should begin at the visible content')
+    h.assert_eq(geometry.height, rows, 'Overlay should fit the visible content')
+    h.assert_eq(top(edit.win), first_line, 'Overlay should show the corresponding cell line')
+  end
+
+  h.assert_eq(top(parent), topline, 'Opening the editor should preserve the notebook viewport')
+  check_geometry(height - 3, 3, 1)
+  local scroll = vim.api.nvim_replace_termcodes('3<C-e>', true, false, true)
+  vim.api.nvim_feedkeys(scroll, 'mx', false)
+  h.assert_eq(top(parent), topline + 3, 'Scrolling the editor should scroll the notebook')
+  check_geometry(height - 6, 6, 1)
+
+  -- Move deep enough into the cell that its first content line is offscreen.
+  vim.api.nvim_win_set_cursor(edit.win, { height * 2 - 1, 0 })
+  vim.api.nvim_exec_autocmds('CursorMoved', { buffer = edit.buf })
+  h.assert_true(vim.wait(1000, function() return top(parent) > start + 1 end),
+    'Moving the edit cursor beyond the viewport should scroll the notebook')
+  local first_line = top(parent) - start
+  local rows = math.min(height, height * 2 - first_line + 1)
+  check_geometry(0, rows, first_line)
+  vim.api.nvim_exec_autocmds('DiagnosticChanged', { buffer = state.facade_buf })
+  vim.wait(30)
+  check_geometry(0, rows, first_line)
+
+  -- Re-entering a top-clipped cell should preserve the same slice.
+  edit_mod.close(state)
+  edit_mod.open(state)
+  edit = state.edit_state
+  check_geometry(0, rows, first_line)
+  h.exit_cell()
+end)
+
 --------------------------------------------------------------------------------
 -- Test: Edit overlay width tracks parent window resizing
 -- Creating a split shrinks the parent notebook window.
