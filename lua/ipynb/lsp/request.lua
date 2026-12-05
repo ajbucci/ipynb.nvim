@@ -15,6 +15,50 @@ local function preserve_shadow_handler_context(method)
   return method == 'textDocument/diagnostic' or method == 'workspace/diagnostic'
 end
 
+-- Hover validates the response against the window where the request started.
+-- Keep the server's character offsets (each client negotiates its own encoding)
+-- and undo only the line offset that we added on the way to the shadow buffer.
+local function hover_handler(bufnr, line_offset, handler)
+  local version = vim.lsp.util.buf_versions[bufnr]
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  local uri = vim.uri_from_bufnr(bufnr)
+
+  local function local_context(ctx)
+    if not ctx then
+      return nil
+    end
+    ctx = vim.deepcopy(ctx)
+    ctx.bufnr = bufnr
+    ctx.version = version
+    if type(ctx.params) == 'table' then
+      if ctx.params.textDocument then
+        ctx.params.textDocument.uri = uri
+      end
+      if ctx.params.position then
+        ctx.params.position.line = ctx.params.position.line - line_offset
+      end
+    end
+    return ctx
+  end
+
+  return function(results, ctx, config)
+    for _, response in pairs(results) do
+      response.context = local_context(response.context)
+      local range = response.result and response.result.range
+      if range then
+        if range.start.line < line_offset or range['end'].line >= line_offset + line_count then
+          -- The optional highlight may span more than the visible cell.
+          response.result.range = nil
+        else
+          range.start.line = range.start.line - line_offset
+          range['end'].line = range['end'].line - line_offset
+        end
+      end
+    end
+    return handler(results, local_context(ctx), config)
+  end
+end
+
 ---Register an interceptor for a specific LSP method
 ---Handler signature: handler(ctx, method, params, orig_handler, client, req_bufnr) -> handled, req_id
 ---@param method string LSP method name (e.g., 'textDocument/formatting')
@@ -235,6 +279,11 @@ function M.install()
 
     if state and state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
       params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
+
+      if method == 'textDocument/hover' and handler and not ctx.is_shadow_buf then
+        local on_hover = hover_handler(bufnr, ctx.line_offset, handler)
+        return orig_buf_request_all(state.shadow_buf, method, params, on_hover)
+      end
 
       -- Wrap handler to rewrite URIs and context bufnr back to facade
       -- When handler is nil, vim.lsp uses the global handler - we need to wrap that too

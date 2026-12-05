@@ -199,6 +199,21 @@ function M.enter_cell(cell_idx)
 	assert(state and state.edit_state, "Should be in edit mode after enter_cell")
 end
 
+---Exercise the built-in hover handler, including its cursor and buffer checks.
+function M.assert_hover_preview(row, col, symbol)
+	vim.api.nvim_win_set_cursor(0, { row, col })
+	local bufnr = vim.api.nvim_get_current_buf()
+	vim.lsp.buf.hover()
+	local appeared = vim.wait(10000, function()
+		local win = vim.b[bufnr].lsp_floating_preview
+		if win and vim.api.nvim_win_is_valid(win) then
+			local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false)
+			return table.concat(lines, '\n'):find(symbol, 1, true) ~= nil
+		end
+	end, 25)
+	M.assert_true(appeared, 'Expected a hover preview containing ' .. symbol)
+end
+
 ---Exit edit mode (close edit float)
 function M.exit_cell()
 	local state = M.get_state()

@@ -65,6 +65,14 @@ if not HAS_LSP then
   vim.cmd('qa!')
 end
 
+h.run_test('hover_from_edit_go', function()
+  h.open_notebook('lsp_test_go.ipynb')
+  h.assert_true(wait_for_lsp(), 'LSP should attach')
+  h.enter_cell(1)
+  h.assert_hover_preview(8, 14, 'add')
+  h.exit_cell()
+end)
+
 --------------------------------------------------------------------------------
 -- Test: Selection range handler uses facade buffer
 --------------------------------------------------------------------------------

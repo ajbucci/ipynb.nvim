@@ -517,25 +517,7 @@ h.run_test('hover_from_facade', function()
 
   -- Position cursor on "hello" in cell 1
   local content_start, _ = cells_mod.get_content_range(state, 1)
-  vim.api.nvim_win_set_cursor(0, { content_start + 1, 4 })
-
-  -- Make hover request
-  local got_result = false
-  local hover_result = nil
-
-  local params = vim.lsp.util.make_position_params()
-  vim.lsp.buf_request(state.facade_buf, 'textDocument/hover', params, function(err, result)
-    got_result = true
-    hover_result = result
-  end)
-
-  vim.wait(5000, function() return got_result end, 100)
-
-  h.assert_true(got_result, 'Should get hover response')
-  -- Hover result should have contents
-  if hover_result then
-    h.assert_true(hover_result.contents ~= nil, 'Hover should have contents')
-  end
+  h.assert_hover_preview(content_start + 1, 4, 'hello')
 end)
 
 --------------------------------------------------------------------------------
@@ -546,30 +528,39 @@ h.run_test('hover_from_edit', function()
   h.open_notebook('lsp_test.ipynb')
   h.assert_true(wait_for_lsp(), 'LSP should attach')
 
-  -- Enter cell 1 which has "def hello"
-  h.enter_cell(1)
-
-  local edit_buf = h.get_edit_buf()
-
-  -- Position cursor on "hello"
-  vim.api.nvim_win_set_cursor(0, { 1, 4 })
-
-  -- Make hover request
-  local got_result = false
-  local hover_result = nil
-
-  local params = vim.lsp.util.make_position_params()
-  vim.lsp.buf_request(edit_buf, 'textDocument/hover', params, function(err, result)
-    got_result = true
-    hover_result = result
-  end)
-
-  vim.wait(5000, function() return got_result end, 100)
-
-  h.assert_true(got_result, 'Should get hover response from edit buffer')
-
+  h.enter_cell(2)
+  h.assert_hover_preview(1, 9, 'hello')
   h.exit_cell()
 end)
+
+-- Neovim 0.12+ discards hover replies after the cursor leaves the symbol.
+if vim.fn.has('nvim-0.12') == 1 then
+  h.run_test('hover_from_edit_discards_stale_reply', function()
+    local state = h.open_notebook('lsp_test.ipynb')
+    h.assert_true(wait_for_lsp(), 'LSP should attach')
+    h.enter_cell(2)
+    local edit_buf = h.get_edit_buf()
+    local clients = vim.lsp.get_clients({ bufnr = state.shadow_buf, method = 'textDocument/hover' })
+    local function hover_pending()
+      for _, client in ipairs(clients) do
+        for _, request in pairs(client.requests) do
+          if request.method == 'textDocument/hover' then
+            return true
+          end
+        end
+      end
+      return false
+    end
+
+    vim.api.nvim_win_set_cursor(0, { 1, 9 })
+    vim.lsp.buf.hover()
+    h.assert_true(hover_pending(), 'Expected an outstanding hover request')
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    h.assert_true(vim.wait(10000, function() return not hover_pending() end), 'Hover should finish')
+    h.assert_true(vim.b[edit_buf].lsp_floating_preview == nil, 'Stale hover should stay closed')
+    h.exit_cell()
+  end)
+end
 
 --------------------------------------------------------------------------------
 -- Test: Document highlight handler uses facade buffer
