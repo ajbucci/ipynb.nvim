@@ -5,6 +5,7 @@
 local M = {}
 
 local util = require('ipynb.lsp.util')
+local completion = require('ipynb.lsp.completion')
 local uri_mod = require('ipynb.lsp.uri')
 
 -- Interceptors registered by other modules (e.g., format)
@@ -57,6 +58,10 @@ local function hover_handler(bufnr, line_offset, handler)
     end
     return handler(results, local_context(ctx), config)
   end
+end
+
+local function is_cell_completion(ctx, method)
+  return ctx.is_edit_buf and (method == 'textDocument/completion' or method == 'completionItem/resolve')
 end
 
 ---Register an interceptor for a specific LSP method
@@ -131,6 +136,10 @@ local function wrap_client(client, shadow_buf)
             return handled, req_id
           end
         end
+      end
+
+      if is_cell_completion(ctx, method) then
+        return completion.request_from_cell(self, orig_request, state, method, params, handler)
       end
 
       -- Rewrite params to point to shadow buffer
@@ -244,6 +253,10 @@ function M.install()
   vim.lsp.buf_request = function(bufnr, method, params, handler, on_unsupported)
     bufnr = util.resolve_bufnr(bufnr)
     local ctx = util.get_buffer_context(bufnr, state_mod)
+    -- Keep the cell buffer until client.request translates the individual reply.
+    if is_cell_completion(ctx, method) then
+      return orig_buf_request(bufnr, method, params, handler, on_unsupported)
+    end
     local state = ctx.state
 
     if state and state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
@@ -275,6 +288,10 @@ function M.install()
   vim.lsp.buf_request_all = function(bufnr, method, params, handler)
     bufnr = util.resolve_bufnr(bufnr)
     local ctx = util.get_buffer_context(bufnr, state_mod)
+    -- Keep the cell buffer until client.request translates the individual reply.
+    if is_cell_completion(ctx, method) then
+      return orig_buf_request_all(bufnr, method, params, handler)
+    end
     local state = ctx.state
 
     if state and state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then

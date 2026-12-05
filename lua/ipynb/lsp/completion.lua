@@ -4,6 +4,84 @@
 
 local M = {}
 
+-- Only protocol edit ranges carry document coordinates. Server-owned data,
+-- snippet text and character offsets must survive completion/resolve verbatim.
+local function shift_range(range, offset)
+  range.start.line = range.start.line + offset
+  range['end'].line = range['end'].line + offset
+end
+
+local function shift_edit_range(range, offset)
+  if not range then return end
+  if range.start then
+    shift_range(range, offset)
+  else
+    shift_range(range.insert, offset)
+    shift_range(range.replace, offset)
+  end
+end
+
+local function shift_item(item, offset)
+  local edit = item.textEdit
+  if edit then shift_edit_range(edit.range or edit, offset) end
+  for _, edit in ipairs(item.additionalTextEdits or {}) do
+    shift_range(edit.range, offset)
+  end
+end
+
+local function fits_cell(item, first, last)
+  for _, edit in ipairs(item.additionalTextEdits or {}) do
+    if edit.range.start.line < first or edit.range['end'].line > last then return false end
+  end
+  return true
+end
+
+function M.request_from_cell(client, request, state, method, params, handler)
+  local edit = state.edit_state
+  local original_params = params
+  local version = vim.lsp.util.buf_versions[edit.buf]
+  local resolving = method == 'completionItem/resolve'
+  if resolving then
+    params = vim.deepcopy(params)
+    shift_item(params, edit.start_line)
+  else
+    require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+    params = require('ipynb.lsp.util').rewrite_params(params, state, true, edit.start_line)
+  end
+
+  local first, last = edit.start_line, edit.end_line
+  local callback = handler or client.handlers[method] or vim.lsp.handlers[method]
+  return request(client, method, params, function(err, result, ctx, config)
+    if result and not err then
+      if resolving then
+        if fits_cell(result, first, last) then
+          shift_item(result, -first)
+        else
+          -- A completion client can only apply edits to its current buffer.
+          err = { code = vim.lsp.protocol.ErrorCodes.RequestFailed, message = 'Completion edits span notebook cells' }
+          result = nil
+        end
+      else
+        local items = {}
+        for _, item in ipairs(result.items or result) do
+          if fits_cell(item, first, last) then
+            shift_item(item, -first)
+            items[#items + 1] = item
+          end
+        end
+        if result.items then
+          result.items = items
+          shift_edit_range(result.itemDefaults and result.itemDefaults.editRange, -first)
+        else
+          result = items
+        end
+      end
+    end
+    local cell_ctx = vim.tbl_extend('force', ctx, { bufnr = edit.buf, params = original_params, version = version })
+    return callback(err, result, cell_ctx, config)
+  end, state.shadow_buf)
+end
+
 ---Make an LSP request to the shadow buffer and return results
 ---Positions are 1:1 so no translation needed
 ---@param state NotebookState

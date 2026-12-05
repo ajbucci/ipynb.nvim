@@ -503,6 +503,110 @@ h.run_test('find_references_from_edit', function()
   h.exit_cell()
 end)
 
+h.run_test('cell_completion_replaces_pending_dict_key', function()
+  local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('lsp_test.ipynb')), '\n'))
+  notebook.cells[1].source = 'from typing import TypedDict'
+  notebook.cells[2].source = table.concat({
+    'class Options(TypedDict):', '    max_concurrency: int',
+    'def f(config: Options): ...', 'f(config={})', 'print(1)',
+  }, '\n')
+  local path = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  local state = h.open_notebook_path(path)
+  h.assert_true(wait_for_lsp(), 'Python LSP should attach')
+  h.enter_cell(2)
+  local buf = h.get_edit_buf()
+  local client
+  for _, candidate in ipairs(vim.lsp.get_clients({ bufnr = buf })) do
+    if candidate.name:match('pyright') then client = candidate end
+  end
+  h.assert_true(client ~= nil, 'Expected Pyright or Basedpyright')
+
+  -- Add a line and a partial quoted key before TextChangedI. A shadow-only
+  -- update using the old cell length would shift the following line twice.
+  vim.api.nvim_buf_set_lines(buf, 3, 4, false, { '# options', 'f(config={"ma"})' })
+  local params = {
+    textDocument = { uri = vim.uri_from_bufnr(buf) }, position = { line = 4, character = 13 },
+    context = { triggerKind = 1 },
+  }
+  local result
+  client:request('textDocument/completion', params, function(_, reply) result = reply end, buf)
+  h.assert_true(vim.wait(10000, function() return result ~= nil end), 'Expected a completion reply')
+  local key_edit
+  for _, item in ipairs(result.items or result) do
+    if item.label:find('max_concurrency', 1, true) then key_edit = item.textEdit end
+  end
+  h.assert_true(key_edit ~= nil, 'Server should see the pending key and offer max_concurrency')
+  h.assert_eq(key_edit.range.start.line, 4, 'Completion should target the cell-relative line')
+  -- Neovim's aggregate API should pass through the same translation once.
+  local replies = vim.lsp.buf_request_sync(buf, 'textDocument/completion', params, 10000)
+  local reply = replies and replies[client.id] and replies[client.id].result
+  h.assert_true(reply ~= nil, 'Expected an aggregate completion reply')
+  local same_edit = false
+  for _, item in ipairs(reply.items or reply) do
+    if item.label:find('max_concurrency', 1, true) then
+      same_edit = vim.deep_equal(item.textEdit, key_edit)
+    end
+  end
+  h.assert_true(same_edit, 'Direct and aggregate requests should agree on the edit range')
+  vim.lsp.util.apply_text_edits({ key_edit }, buf, client.offset_encoding)
+  vim.api.nvim_exec_autocmds('TextChangedI', { buffer = buf })
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  h.assert_eq(lines[5], 'f(config={"max_concurrency"})', 'Replace the quoted prefix exactly once')
+  h.assert_eq(lines[6], 'print(1)', 'Preserve the following line')
+  local start = state.edit_state.start_line
+  h.assert_eq(table.concat(vim.api.nvim_buf_get_lines(state.shadow_buf, start, start + #lines, false), '\n'),
+    table.concat(lines, '\n'), 'Shadow should match after normal edit synchronization')
+  h.exit_cell()
+end)
+
+h.run_test('cell_completion_range_shapes_and_resolve', function()
+  local state = h.open_notebook('lsp_test.ipynb')
+  h.enter_cell(2)
+  local edit = state.edit_state
+  local first = edit.start_line
+  local function range(line)
+    return { start = { line = line, character = 1 }, ['end'] = { line = line, character = 2 } }
+  end
+  local function round_trip(method, params, reply)
+    local sent, received, failure
+    require('ipynb.lsp.completion').request_from_cell({}, function(_, _, outgoing, respond, buf)
+      h.assert_eq(buf, state.shadow_buf, 'Server should receive the shadow document')
+      sent = outgoing
+      respond(nil, vim.deepcopy(reply), { bufnr = buf })
+    end, state, method, params, function(err, result, ctx)
+      h.assert_eq(ctx.bufnr, edit.buf, 'Reply belongs to the edit buffer')
+      received, failure = result, err
+    end)
+    return received, sent, failure
+  end
+  local item = {
+    label = 'key', textEdit = { insert = range(first), replace = range(first), newText = 'key' },
+    additionalTextEdits = { { range = range(first + 1), newText = 'tail' } },
+    data = { range = range(first) },
+  }
+  local external = { label = 'auto-import', additionalTextEdits = { { range = range(0), newText = 'import x' } } }
+  local method = 'textDocument/completion'
+  local list = round_trip(method, {}, {
+    items = { item, external }, itemDefaults = { editRange = range(first) }, isIncomplete = true,
+  })
+  h.assert_eq(#list.items, 1, 'An edit targeting another cell must not be applied in this one')
+  h.assert_eq(list.itemDefaults.editRange.start.line, 0, 'Translate default text edit')
+  local local_item = list.items[1]
+  h.assert_eq(local_item.textEdit.insert.start.line, 0)
+  h.assert_eq(local_item.textEdit.replace['end'].line, 0)
+  h.assert_eq(local_item.additionalTextEdits[1].range.start.line, 1)
+  local resolved, sent = round_trip('completionItem/resolve', local_item, item)
+  h.assert_true(vim.deep_equal(sent, item), 'Resolve should restore server coordinates and preserve opaque data')
+  h.assert_true(vim.deep_equal(resolved, local_item), 'Resolved item should return in cell coordinates')
+  local defaults = round_trip(method, {}, {
+    items = { { label = 'key' } }, itemDefaults = { editRange = { insert = range(first), replace = range(first) } },
+  })
+  h.assert_eq(defaults.itemDefaults.editRange.insert.start.line, 0)
+  h.assert_eq(defaults.itemDefaults.editRange.replace['end'].line, 0)
+  h.exit_cell()
+end)
+
 --------------------------------------------------------------------------------
 -- Test: Hover (K) from facade buffer
 -- Position cursor on identifier, request hover info.

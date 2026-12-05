@@ -532,6 +532,35 @@ local function sync_pending_edit(state, edit)
   return true
 end
 
+-- Completion can request the current text before the TextChangedI callback.
+-- Both callers must update undo grouping, cell boundaries and the shadow together.
+function M.sync_edit(state, inserting)
+  local edit = state.edit_state
+  if state.skip_sync or not edit then return end
+  local old_end = edit.end_line
+  local changed = sync_pending_edit(state, edit)
+  if changed then
+    require('ipynb.lsp').refresh_facade_diagnostics(state)
+    refresh_edit_window(state)
+    if edit.end_line ~= old_end then
+      require('ipynb.cells').place_markers(state)
+      if not inserting then
+        require('ipynb.visuals').render_all(state)
+        local images = require('ipynb.images')
+        if images.is_available() then images.sync_positions(state) end
+      end
+    end
+  end
+  if inserting then
+    edit.insert_synced = edit.insert_synced or changed
+  elseif changed or edit.insert_synced then
+    edit.insert_synced = false
+    vim.api.nvim_buf_call(state.facade_buf, function()
+      vim.cmd('let &undolevels = &undolevels')
+    end)
+  end
+end
+
 ---Setup real-time sync from edit buffer to facade and shadow.
 function M.setup_sync(state, buf)
   local group = vim.api.nvim_create_augroup('NotebookSync_' .. buf, { clear = true })
@@ -539,29 +568,8 @@ function M.setup_sync(state, buf)
     group = group,
     buffer = buf,
     callback = function(ev)
-      local edit = state.edit_state
-      if state.skip_sync or not edit or edit.buf ~= buf then return end
-      local old_end = edit.end_line
-      local changed = sync_pending_edit(state, edit)
-      if changed then
-        require('ipynb.lsp').refresh_facade_diagnostics(state)
-        refresh_edit_window(state)
-        if edit.end_line ~= old_end then
-          require('ipynb.cells').place_markers(state)
-          if ev.event ~= 'TextChangedI' then
-            require('ipynb.visuals').render_all(state)
-            local images = require('ipynb.images')
-            if images.is_available() then images.sync_positions(state) end
-          end
-        end
-      end
-      if ev.event == 'TextChangedI' then
-        edit.insert_synced = edit.insert_synced or changed
-      elseif changed or edit.insert_synced then
-        edit.insert_synced = false
-        vim.api.nvim_buf_call(state.facade_buf, function()
-          vim.cmd('let &undolevels = &undolevels')
-        end)
+      if state.edit_state and state.edit_state.buf == buf then
+        M.sync_edit(state, ev.event == 'TextChangedI')
       end
     end,
   })
