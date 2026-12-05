@@ -99,7 +99,8 @@ end
 ---@param method string|nil LSP method name (to determine URI scheme)
 ---@return any
 function M.rewrite_result_uris(result, state, method)
-  if not result or type(result) ~= 'table' then
+  -- Reference pickers can read the line-aligned shadow directly from disk.
+  if method == 'textDocument/references' or not result or type(result) ~= 'table' then
     return result
   end
 
@@ -107,7 +108,7 @@ function M.rewrite_result_uris(result, state, method)
   local facade_abs = vim.fn.fnamemodify(state.facade_path, ':p')
 
   -- Navigation methods (gd, gD, gi, gt) use file:// so bufadd finds existing facade buffer
-  -- Other methods (gr references, etc.) use nb:// so pickers show facade content
+  -- Other rewritten results use nb:// so pickers show facade content
   local facade_uri
   if method and NAVIGATION_METHODS[method] then
     facade_uri = vim.uri_from_fname(facade_abs)

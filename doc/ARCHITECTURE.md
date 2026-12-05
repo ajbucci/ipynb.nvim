@@ -615,8 +615,7 @@ All LSP entry points are wrapped at the API level:
 - `vim.lsp.buf_detach_client` (suppresses detach warnings for facade/edit buffers)
 - client `request()` and `supports_method()`
 
-These wrappers rewrite params to the shadow buffer and rewrite result URIs back to facade
-(`file://` for navigation methods, `nb://` for picker previews).
+These wrappers send requests to the shadow buffer. References retain the shadow file URI so both file- and buffer-based pickers can preview the code. Other results use facade URIs.
 
 Edit buffer requests are line-offset by `edit_state.start_line` so positions map to the
 correct lines in the shadow buffer. Facade requests stay 1:1.
@@ -654,7 +653,7 @@ end
 
 **URI Scheme Strategy:**
 
-LSP results contain URIs pointing to the shadow buffer, which must be rewritten to reference the facade. The strategy differs by method type:
+LSP results can point to the shadow buffer. The URI strategy depends on the method:
 
 ```lua
 -- Navigation methods (gd, gD, gi, gt): use file:// scheme
@@ -662,10 +661,8 @@ LSP results contain URIs pointing to the shadow buffer, which must be rewritten 
 -- - file:// lets bufadd() find existing facade buffer by path
 -- - Result: cursor moves to target location in facade
 
--- Reference methods (gr, etc.): use custom nb:// scheme
--- - Shows list of locations in picker (fzf-lua, telescope)
--- - nb:// triggers BufReadCmd to render preview with facade content
--- - Result: picker shows notebook content, not raw JSON
+-- References keep the line-aligned shadow file for previews. Opening a result
+-- redirects to the notebook, or to the originating editor for a same-cell jump.
 
 local NAVIGATION_METHODS = {
   ['textDocument/definition'] = true,
@@ -676,6 +673,7 @@ local NAVIGATION_METHODS = {
 }
 
 local function rewrite_result_uris(result, state, method)
+  if method == 'textDocument/references' then return result end
   -- Navigation methods → file:// (direct jump to facade)
   -- Other methods → nb:// (picker preview support)
   local facade_uri

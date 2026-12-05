@@ -64,6 +64,11 @@ local function is_cell_completion(ctx, method)
   return ctx.is_edit_buf and (method == 'textDocument/completion' or method == 'completionItem/resolve')
 end
 
+local function needs_client_context(ctx, method)
+  return is_cell_completion(ctx, method)
+    or (method == 'textDocument/references' and ctx.state and not ctx.is_shadow_buf)
+end
+
 ---Register an interceptor for a specific LSP method
 ---Handler signature: handler(ctx, method, params, orig_handler, client, req_bufnr) -> handled, req_id
 ---@param method string LSP method name (e.g., 'textDocument/formatting')
@@ -140,6 +145,14 @@ local function wrap_client(client, shadow_buf)
 
       if is_cell_completion(ctx, method) then
         return completion.request_from_cell(self, orig_request, state, method, params, handler)
+      end
+
+      if method == 'textDocument/references' then
+        state.reference_origin = ctx.is_edit_buf and state.edit_state or nil
+        if ctx.is_edit_buf then
+          require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+        end
+        require('ipynb.lsp.shadow').flush_shadow_write(state)
       end
 
       -- Rewrite params to point to shadow buffer
@@ -253,8 +266,8 @@ function M.install()
   vim.lsp.buf_request = function(bufnr, method, params, handler, on_unsupported)
     bufnr = util.resolve_bufnr(bufnr)
     local ctx = util.get_buffer_context(bufnr, state_mod)
-    -- Keep the cell buffer until client.request translates the individual reply.
-    if is_cell_completion(ctx, method) then
+    -- Preserve the originating buffer until the individual client request.
+    if needs_client_context(ctx, method) then
       return orig_buf_request(bufnr, method, params, handler, on_unsupported)
     end
     local state = ctx.state
@@ -288,8 +301,8 @@ function M.install()
   vim.lsp.buf_request_all = function(bufnr, method, params, handler)
     bufnr = util.resolve_bufnr(bufnr)
     local ctx = util.get_buffer_context(bufnr, state_mod)
-    -- Keep the cell buffer until client.request translates the individual reply.
-    if is_cell_completion(ctx, method) then
+    -- Preserve the originating buffer until the individual client request.
+    if needs_client_context(ctx, method) then
       return orig_buf_request_all(bufnr, method, params, handler)
     end
     local state = ctx.state

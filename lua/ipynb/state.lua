@@ -54,6 +54,7 @@ local M = {}
 ---@field source_path string Original .ipynb path
 ---@field namespace number Extmark namespace
 ---@field edit_state EditState|nil
+---@field reference_origin EditState|nil Cell editor that initiated a references lookup
 ---@field kernel table|nil Kernel connection
 ---@field metadata table Notebook-level metadata
 ---@field images table|nil Image objects indexed by cell.id (string)

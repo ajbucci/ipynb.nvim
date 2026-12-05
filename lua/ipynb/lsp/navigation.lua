@@ -12,6 +12,54 @@ function M.install()
   local state_mod = require('ipynb.state')
   local uri_mod = require('ipynb.lsp.uri')
 
+  -- Pickers may open a filename directly instead of calling show_document.
+  -- Read their final cursor after the jump, in the window they selected.
+  vim.api.nvim_create_autocmd('BufEnter', {
+    callback = function(args)
+      local win = vim.api.nvim_get_current_win()
+      local state = state_mod.get_by_shadow(args.buf)
+      if not state then
+        state = state_mod.get_by_facade(args.buf) or state_mod.get_from_edit_buf(args.buf)
+        if state and state.reference_origin then
+          local origin = state.reference_origin
+          -- On cancel or an ordinary return, forget the lookup. A picker may
+          -- briefly return here in the same turn before opening the result.
+          vim.schedule(function()
+            if state.reference_origin == origin and vim.api.nvim_get_current_buf() == args.buf then
+              state.reference_origin = nil
+            end
+          end)
+        end
+        return
+      end
+
+      local edit = state.edit_state
+      local in_editor = edit and edit.win == win
+      if vim.wo[win].previewwindow or (vim.api.nvim_win_get_config(win).relative ~= '' and not in_editor) then
+        return
+      end
+      local origin = state.reference_origin
+      vim.schedule(function()
+        if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= args.buf
+          or not vim.api.nvim_buf_is_loaded(state.facade_buf) then return end
+        if state.reference_origin == origin then state.reference_origin = nil end
+        local pos = vim.api.nvim_win_get_cursor(win)
+        if in_editor and state.edit_state == edit then
+          require('ipynb.edit').close(state)
+          win = edit.parent_win
+          if not vim.api.nvim_win_is_valid(win) then return end
+        end
+        vim.api.nvim_win_set_buf(win, state.facade_buf)
+        vim.api.nvim_win_set_cursor(win, pos)
+        vim.bo[args.buf].buflisted = false
+        if origin and vim.api.nvim_get_current_win() == win then
+          local _, cell = require('ipynb.cells').get_cell_at_line(state, pos[1] - 1)
+          if cell and cell.id == origin.cell_id then require('ipynb.edit').open(state) end
+        end
+      end)
+    end,
+  })
+
   -- Store original functions
   local orig_win_set_buf = vim.api.nvim_win_set_buf
   local orig_win_set_cursor = vim.api.nvim_win_set_cursor
@@ -130,6 +178,12 @@ function M.install()
       end
     end
 
+    if state and state.shadow_path and uri == vim.uri_from_fname(state.shadow_path) then
+      -- Let Neovim choose the window and convert character offsets to bytes.
+      -- The same BufEnter path handles both this jump and picker file opens.
+      return orig_show_document(location, offset_encoding, opts)
+    end
+
     -- Check if we're in an edit float and need to close it
     if state and state.edit_state and state.edit_state.buf == current_buf then
       local edit = state.edit_state
@@ -216,15 +270,6 @@ function M.install()
               break
             end
           end
-        end
-      end
-
-      -- Check if location points to shadow buffer
-      if state.shadow_path and path == state.shadow_path then
-        local range = location.range or location.targetSelectionRange or location.targetRange
-        if range then
-          local line = range.start.line + 1 -- LSP is 0-indexed
-          return jump_to_facade_and_edit(state, line, range.start.character)
         end
       end
 

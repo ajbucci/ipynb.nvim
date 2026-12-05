@@ -457,11 +457,30 @@ h.run_test('find_references_from_facade', function()
   vim.wait(5000, function() return got_result end, 100)
 
   h.assert_true(got_result, 'Should get references response')
-  -- Should find at least 2 references: definition in cell 1, usage in cell 2
-  if references_result then
-    h.assert_true(#references_result >= 2,
-      string.format('Should find at least 2 references, found %d', #references_result))
+  h.assert_true(references_result and #references_result >= 2, 'Expected definition and usage')
+  local target = references_result[1]
+  h.assert_eq(target.uri, vim.uri_from_fname(state.shadow_path), 'Preview should resolve to a file')
+  local row = target.range.start.line + 1
+  local disk_line = vim.fn.readfile(vim.uri_to_fname(target.uri))[row]
+  h.assert_true(disk_line:find('hello', 1, true) ~= nil, 'Disk preview should contain source code')
+
+  -- A buffer-based picker caches the ID, hides its preview for zero matches,
+  -- then shows the same ID again when the filter is cleared.
+  local buf = vim.uri_to_bufnr(target.uri)
+  for _ = 1, 2 do
+    local preview = vim.api.nvim_open_win(buf, false, {
+      relative = 'editor', row = 0, col = 0, width = 30, height = 3, style = 'minimal',
+    })
+    h.assert_eq(vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1], disk_line)
+    vim.api.nvim_win_close(preview, true)
   end
+  vim.cmd('split')
+  local destination = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(destination, buf)
+  vim.api.nvim_win_set_cursor(destination, { row, target.range.start.character })
+  h.assert_true(vim.wait(1000, function() return vim.api.nvim_win_get_buf(destination) == state.facade_buf end))
+  h.assert_true(vim.deep_equal(vim.api.nvim_win_get_cursor(destination), { row, target.range.start.character }))
+  vim.api.nvim_win_close(destination, true)
 end)
 
 --------------------------------------------------------------------------------
@@ -495,12 +514,27 @@ h.run_test('find_references_from_edit', function()
   vim.wait(5000, function() return got_result end, 100)
 
   h.assert_true(got_result, 'Should get references response from edit buffer')
-  if references_result then
-    h.assert_true(#references_result >= 2,
-      string.format('Should find at least 2 references from edit, found %d', #references_result))
+  h.assert_true(references_result and #references_result >= 2, 'Expected definition and usage')
+  local state = h.get_state()
+  local definition, usage
+  for _, location in ipairs(references_result) do
+    h.assert_eq(location.uri, vim.uri_from_fname(state.shadow_path))
+    if location.range.start.character == 4 then definition = location else usage = location end
   end
+  h.assert_true(definition and usage, 'Expected references in both fixture cells')
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.lsp.util.show_document(definition, 'utf-16', { focus = true })
+  h.assert_true(vim.wait(1000, function()
+    return vim.api.nvim_get_current_buf() == edit_buf and vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 4 })
+  end), 'Same-cell selection should focus the original editor at the reference')
 
-  h.exit_cell()
+  local replies = vim.lsp.buf_request_sync(edit_buf, 'textDocument/references', params, 5000)
+  h.assert_true(replies and next(replies), 'Second lookup should complete')
+  vim.lsp.util.show_document(usage, 'utf-16', { focus = true })
+  h.assert_true(vim.wait(1000, function()
+    return vim.api.nvim_get_current_buf() == state.facade_buf and not state.edit_state
+  end), 'Cross-cell selection should focus the notebook')
+  h.assert_true(vim.deep_equal(vim.api.nvim_win_get_cursor(0), { usage.range.start.line + 1, usage.range.start.character }))
 end)
 
 h.run_test('cell_completion_replaces_pending_dict_key', function()
