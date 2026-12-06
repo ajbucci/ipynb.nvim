@@ -13,6 +13,7 @@ local M = {}
 ---@field folding FoldingConfig
 ---@field format FormatConfig
 ---@field shadow ShadowConfig
+---@field codeActions table<string, table<string, "each_cell"|"whole_notebook"|false>> Notebook action allowlist by LSP client name and exact kind
 
 ---@class FloatConfig
 ---@field width number Window width as fraction of screen (0-1) - used for centered mode
@@ -108,6 +109,9 @@ local M = {}
 
 ---@type NotebookConfig
 M.defaults = {
+	codeActions = {
+		ruff = { ["source.organizeImports"] = "each_cell" },
+	},
 	float = {
 		width = 0.9,
 		height = 0.7,
@@ -207,10 +211,29 @@ M.defaults = {
 ---@type NotebookConfig
 M.config = vim.deepcopy(M.defaults)
 
+-- A server may qualify an LSP action kind with its own name. Preserve all
+-- other components, including more specific kinds such as refactor.extract.
+function M.action_kind(server, kind)
+	if kind and vim.endswith(kind, "." .. server) then
+		return kind:sub(1, -#server - 2)
+	end
+	return kind
+end
+
 ---Setup configuration with user overrides
 ---@param opts NotebookConfig|nil
 function M.setup(opts)
-	M.config = vim.tbl_deep_extend("force", M.defaults, opts or {})
+	opts = vim.deepcopy(opts or {})
+	for server, rules in pairs(opts.codeActions or {}) do
+		local normalized = {}
+		for kind, mode in pairs(rules) do
+			local key = M.action_kind(server, kind)
+			-- An explicit short spelling takes precedence, including false.
+			if key == kind or rules[key] == nil then normalized[key] = mode end
+		end
+		opts.codeActions[server] = normalized
+	end
+	M.config = vim.tbl_deep_extend("force", M.defaults, opts)
 end
 
 ---Get current configuration

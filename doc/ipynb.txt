@@ -443,7 +443,14 @@ LSP: ~
     - Rename (`vim.lsp.buf.rename()`)
     - Formatting (`vim.lsp.buf.format()`)
 
-    Not supported: code actions (can span cell boundaries unsafely).
+    Notebook code actions are enabled per language server. Ruff Organize
+    Imports operates on all Python cells. Fix All is disabled by default.
+    To opt in to other text edits, set codeActions in setup(), e.g. >
+        codeActions = { ruff = { quickfix = "whole_notebook" } }
+<   Both modes cover all code cells. "each_cell" analyzes each independently;
+    "whole_notebook" analyzes their combined code. Entries merge with the
+    defaults by client name and action kind. A matching client suffix is optional. Set a kind to false to
+    disable it.
 
 ==============================================================================
 COMMANDS                                                       *ipynb-commands*

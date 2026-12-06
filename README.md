@@ -319,6 +319,9 @@ require("ipynb").setup({
     -- This option control how many blank lines to keep:
     trailing_blank_lines = 0,  -- # trailing blank lines to keep per cell when formatted
   },
+  codeActions = {
+    ruff = { ["source.organizeImports"] = "each_cell" },
+  },
   -- Shadow buffer location (use "workspace" if LSP needs project/module layout)
   shadow = {
     location = "temp",   -- "temp" (default) or "workspace"
@@ -329,6 +332,25 @@ require("ipynb").setup({
 <!-- config:end -->
 
 </details>
+
+### Notebook code actions
+
+Ruff Organize Imports is the only notebook code action enabled by default. Both modes run across the entire notebook, even when invoked from a cell editor. The mode controls what the language server sees.
+
+- `"each_cell"` presents each code cell separately. Ruff uses this mode to sort imports within each cell.
+- `"whole_notebook"` presents all code cells together. Use it when a later cell can affect a fix, such as when checking whether an import is unused.
+
+To enable Ruff quick fixes while keeping the default, add this to your plugin spec.
+
+```lua
+opts = {
+  codeActions = {
+    ruff = { quickfix = "whole_notebook" },
+  },
+}
+```
+
+Entries merge by client name and action kind. Set an existing kind to a different mode to override it, or to `false` to disable it. Under `ruff`, `["source.organizeImports"]` also matches `source.organizeImports.ruff`. All accepted edits form one undo step. [Adding a built-in action](CONTRIBUTING.md#notebook-code-actions)
 
 ## ⌨️ Commands
 
@@ -465,6 +487,7 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 - [x] Variable inspector (Jupyter inspect protocol, auto-hover)
 - [x] Partial LSP support (diagnostics, completion, hover, definition, references, rename, formatting, document symbols, signature help, document highlight, inlay hints)
 - [x] Multi-language support (Python, Julia, R, etc.)
+- [x] [Notebook code actions](#notebook-code-actions), including Ruff Organize Imports
 - [x] Cell folding
 - [x] Cell formatting via LSP (`:NotebookFormatCell`, `:NotebookFormatAll`, or `vim.lsp.buf.format()`)
 - [x] Health check (`:checkhealth ipynb`)
@@ -480,4 +503,4 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 
 🚫 **Not Supported:**
 
-- Code actions (`textDocument/codeAction`) - code actions can modify arbitrary ranges potentially spanning cell boundaries, making them tricky to implement in this notebook architecture
+- Notebook code actions outside the allowlist. Fix All is disabled by default.

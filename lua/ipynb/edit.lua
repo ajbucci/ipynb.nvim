@@ -209,6 +209,19 @@ local function replace_buf_lines(buf, lines)
   end
 end
 
+-- Reposition the open editor when a notebook-wide edit changes earlier cells.
+function M.refresh_after_cell_edits(state, updates)
+  local edit = state.edit_state
+  if not edit then return end
+  local lines = updates[edit.cell_idx]
+  if lines then
+    replace_buf_lines(edit.buf, lines)
+    edit.last_changedtick = vim.api.nvim_buf_get_changedtick(edit.buf)
+  end
+  edit.start_line, edit.end_line = require('ipynb.cells').get_content_range(state, edit.cell_idx)
+  refresh_edit_window(state)
+end
+
 ---@param path string|nil
 ---@return string|nil
 local function normalize_source_path(path)
