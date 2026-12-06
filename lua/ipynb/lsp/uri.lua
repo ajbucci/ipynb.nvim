@@ -104,6 +104,11 @@ function M.rewrite_result_uris(result, state, method)
     return result
   end
 
+  if method == 'textDocument/codeAction' or method == 'codeAction/resolve' then
+    -- Keep workspace edit targets and opaque server data intact.
+    return result
+  end
+
   local shadow_uri = vim.uri_from_fname(state.shadow_path)
   local facade_abs = vim.fn.fnamemodify(state.facade_path, ':p')
 

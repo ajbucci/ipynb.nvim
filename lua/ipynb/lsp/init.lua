@@ -73,6 +73,7 @@ function M.install_global_proxy()
 
   -- 5. Rename interceptor
   rename.install()
+  require('ipynb.lsp.workspace').install()
 end
 
 return M

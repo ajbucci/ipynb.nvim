@@ -46,6 +46,14 @@ Notes:
 - Favor incremental, well-tested changes over big refactors.
 - Add/extend tests in `tests/` when behavior changes.
 
+## Notebook code actions
+
+1. Try the action in your own plugin options. Choose `each_cell` for independent analysis or `whole_notebook` when the server needs cross-cell context. [Configuration example](README.md#notebook-code-actions)
+2. Add the same entry to `codeActions` in the plugin defaults. Use the Neovim client name and the exact LSP action kind. You can omit a trailing client name, as in `ruff = { ["source.organizeImports"] = "each_cell" }`. [Plugin defaults](lua/ipynb/config.lua)
+3. Exercise the action with the real server in a notebook with at least two code cells. Choose a case that distinguishes the modes, such as an import in one cell used only in another. Check the saved cell contents and verify that one undo restores the changes. [LSP tests](tests/test_lsp.lua)
+
+The allowlist supports text edits contained within code cells. The runner rejects actions that execute a server command, modify another file, or replace text across a cell boundary.
+
 ## Pull Requests
 
 When opening a PR, please include:

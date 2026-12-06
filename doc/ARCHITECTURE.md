@@ -884,14 +884,9 @@ end
 
 3. **Update edit buffer**: If rename was triggered from edit float, sync the edit buffer content after applying edits.
 
-**Not Supported - Code Actions:**
+**Notebook code actions**
 
-LSP code actions (`textDocument/codeAction`) are intentionally not supported because:
-
-- Code actions can modify arbitrary ranges, potentially spanning cell boundaries
-- Actions like "organize imports" may move code between cells unpredictably
-- The complexity of safely handling cross-cell modifications is high
-- Users can still run code actions manually in the shadow buffer if needed
+The request proxy filters each client’s response by server name and exact action kind. The built-in allowlist and user additions in `codeActions` select `each_cell` (one document per code cell) or `whole_notebook` (one combined code document). All edits are staged and validated before a single notebook undo step. [Contributor guide](../CONTRIBUTING.md#notebook-code-actions)
 
 🚧 **Not Tested (may or may not work):**
 

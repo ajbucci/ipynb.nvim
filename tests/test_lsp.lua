@@ -537,6 +537,314 @@ h.run_test('find_references_from_edit', function()
   h.assert_true(vim.deep_equal(vim.api.nvim_win_get_cursor(0), { usage.range.start.line + 1, usage.range.start.character }))
 end)
 
+h.run_test('ruff_organizes_live_notebook_in_one_undo', function()
+  local nb = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('lsp_test.ipynb')), '\n'))
+  nb.cells[1].id = 'imports'
+  nb.cells[1].source = 'import sys, os'
+  nb.cells[2].id = 'consumer'
+  nb.cells[2].source = 'import pathlib\nimport json\n\nprint(sys.version)'
+  nb.cells[2].outputs = { { output_type = 'stream', name = 'stdout', text = { 'existing output\n' } } }
+  table.insert(nb.cells, 2, { id = 'notes', cell_type = 'markdown', source = 'import z\nimport a', metadata = { keep = true } })
+  local path = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile({ vim.json.encode(nb) }, path)
+  local state = h.open_notebook_path(path)
+  h.assert_true(vim.wait(5000, function()
+    return #vim.lsp.get_clients({ bufnr = state.shadow_buf, name = 'ruff' }) > 0
+  end))
+  h.enter_cell(3)
+  local buf = state.edit_state.buf
+  local notify = vim.notify
+  local stale = false
+  vim.notify = function(msg, ...)
+    if msg:lower():find('the notebook changed', 1, true) then stale = true else notify(msg, ...) end
+  end
+  local ok, err = pcall(function()
+    vim.lsp.buf.code_action({ context = { only = { 'source.organizeImports' } }, apply = true })
+    -- Type before the server responds. No part of its earlier edit should land.
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { 'import time' })
+    h.assert_true(vim.wait(5000, function() return stale end))
+    h.assert_eq(state.cells[1].source, nb.cells[1].source)
+  end)
+  vim.notify = notify
+  if not ok then error(err) end
+  local unsorted = 'import time\n' .. nb.cells[3].source
+  local sorted = 'import json\nimport pathlib\nimport time\n\nprint(sys.version)'
+  vim.lsp.buf.code_action({ context = { only = { 'source.organizeImports' } }, apply = true })
+  h.assert_true(vim.wait(5000, function() return state.cells[3].source == sorted end), 'Ruff should sort the live notebook')
+  h.assert_eq(state.cells[1].source, 'import os\nimport sys')
+  h.assert_eq(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'), sorted)
+  h.assert_eq(vim.api.nvim_get_current_buf(), buf)
+  h.assert_eq(state.edit_state.start_line, require('ipynb.cells').get_content_range(state, 3))
+  require('ipynb.edit').global_undo(state)
+  h.assert_eq(state.cells[1].source, nb.cells[1].source)
+  h.assert_eq(state.cells[3].source, unsorted, 'One undo should retain the preceding edit')
+  h.exit_cell()
+  -- Select the Ruff action from the ordinary source-actions menu.
+  vim.lsp.buf.code_action({
+    context = { only = { 'source' } },
+    filter = function(action) return action.kind == 'source.organizeImports.ruff' end,
+    apply = true,
+  })
+  h.assert_true(vim.wait(5000, function() return state.cells[3].source == sorted end))
+  h.assert_eq(vim.api.nvim_get_current_buf(), state.facade_buf)
+  h.assert_eq(#vim.fn.win_findbuf(state.shadow_buf), 0)
+  h.assert_false(vim.bo[state.shadow_buf].modified)
+  vim.cmd('write')
+  local saved = vim.json.decode(table.concat(vim.fn.readfile(path), '\n'))
+  h.assert_eq(#saved.cells, 3)
+  for i, cell in ipairs(saved.cells) do
+    h.assert_eq(cell.id, nb.cells[i].id)
+    h.assert_true(vim.deep_equal(cell.metadata, nb.cells[i].metadata))
+    h.assert_eq(table.concat(cell.source), state.cells[i].source)
+  end
+  h.assert_eq(state.cells[2].source, nb.cells[2].source)
+  h.assert_true(vim.deep_equal(saved.cells[3].outputs, nb.cells[3].outputs))
+end)
+
+h.run_test('fix_all_is_disabled_for_notebooks', function()
+  local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('lsp_test.ipynb')), '\n'))
+  notebook.cells[1].source = 'import sys\nimport os\nimport math'
+  notebook.cells[2].source = 'print(os.name, sys.version)'
+  local path = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  local state = h.open_notebook_path(path)
+  local ruff
+  h.assert_true(vim.wait(5000, function()
+    ruff = vim.lsp.get_clients({ bufnr = state.shadow_buf, name = 'ruff' })[1]
+    return ruff ~= nil
+  end), 'Ruff should attach for source actions')
+
+  local original_shadow = vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
+  local params = vim.lsp.util.make_range_params(0, ruff.offset_encoding)
+  local reason = 'Fix All is unsupported in notebooks'
+  params.context = { only = { 'source.fixAll' }, diagnostics = {} }
+  local reply = ruff:request_sync('textDocument/codeAction', params, 5000, state.facade_buf)
+  h.assert_true(reply and vim.deep_equal(reply.result, {}), 'Fix All should be absent from the notebook menu')
+
+  local notify = vim.notify
+  local message
+  vim.notify = function(msg) message = msg end
+  local ok, err = pcall(function()
+    local function invoke_actions()
+      for _, requested in ipairs({ 'source.fixAll', 'source.fixAll.ruff', 'notebook.source.fixAll.ruff' }) do
+        message = nil
+        vim.lsp.buf.code_action({ context = { only = { requested }, diagnostics = {} }, apply = true })
+        h.assert_eq(message, reason, requested)
+      end
+    end
+    invoke_actions()
+    h.enter_cell(1)
+    invoke_actions()
+    h.exit_cell()
+  end)
+  vim.notify = notify
+  if not ok then error(err) end
+  h.assert_eq(vim.api.nvim_get_current_buf(), state.facade_buf)
+  h.assert_false(vim.bo[state.facade_buf].modified)
+  h.assert_false(vim.bo[state.shadow_buf].modified)
+  h.assert_eq(#vim.fn.win_findbuf(state.shadow_buf), 0)
+  h.assert_true(vim.deep_equal(original_shadow, vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)))
+  vim.cmd('write')
+  local saved = require('ipynb.io').read_ipynb(path)
+  h.assert_eq(#saved, 2)
+  for i, cell in ipairs(saved) do h.assert_eq(cell.source, notebook.cells[i].source) end
+end)
+
+h.run_test('code_action_defaults_merge_with_user_options', function()
+  local config = require('ipynb.config')
+  local original = config.get()
+  local imports = 'source.organizeImports'
+  local actions = { { title = 'Organize', kind = imports .. '.ruff' }, { title = 'Fix', kind = 'quickfix' } }
+  local offered = require('ipynb.lsp.workspace').code_actions
+  local ok, err = pcall(function()
+    config.setup({ codeActions = { ruff = { quickfix = 'whole_notebook' }, other = { quickfix = 'each_cell' } } })
+    h.assert_eq(config.get().codeActions.ruff[imports], 'each_cell')
+    h.assert_eq(#offered('ruff', actions), 2)
+    h.assert_eq(#offered('other', actions), 1)
+    h.assert_eq(#offered('unlisted', actions), 0)
+    h.assert_eq(#offered('ruff', { { kind = imports .. '.other' }, { kind = imports .. '.subkind.ruff' } }), 0)
+    h.assert_eq(#offered('ruff', { { title = 'Organize', kind = imports } }), 1)
+
+    config.setup({ codeActions = { ruff = { [imports] = 'whole_notebook' } } })
+    h.assert_eq(config.get().codeActions.ruff[imports], 'whole_notebook')
+    config.setup({ codeActions = { ruff = { [imports .. '.ruff'] = false } } })
+    h.assert_eq(#offered('ruff', actions), 0)
+    config.setup({})
+    h.assert_eq(config.get().codeActions.ruff[imports], 'each_cell')
+    h.assert_eq(#offered('ruff', actions), 1)
+  end)
+  config.setup(original)
+  if not ok then error(err) end
+end)
+
+h.run_test('notebook_action_allowlist_checks_provider_kind_and_input_granularity', function()
+  local workspace = require('ipynb.lsp.workspace')
+  local actions = {
+    { title = 'Organize', kind = 'source.organizeImports.ruff', data = 'resolve later' },
+    { title = 'Remove import', kind = 'quickfix', edit = { changes = {} } },
+    { title = 'Run command', command = 'server.command' },
+    { title = 'Deferred refactor', kind = 'refactor', data = { resolve = true } },
+  }
+  h.assert_eq(#workspace.code_actions('another-server', actions), 0)
+  local allowed = workspace.code_actions('ruff', actions)
+  h.assert_eq(#allowed, 1)
+  h.assert_eq(allowed[1].command, 'ipynb.codeAction')
+  h.assert_eq(allowed[1].edit, nil)
+
+  local nb = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('lsp_test.ipynb')), '\n'))
+  nb.cells[1].source = 'import sys\nprint("one")'
+  nb.cells[2].source = 'import os\nprint(sys.version)'
+  local path = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile({ vim.json.encode(nb) }, path)
+  local state = h.open_notebook_path(path)
+  local client
+  h.assert_true(vim.wait(5000, function()
+    client = vim.lsp.get_clients({ bufnr = state.shadow_buf, name = 'ruff' })[1]
+    return client ~= nil
+  end))
+  local config = require('ipynb.config')
+  local original = config.get()
+  local kind = 'source.fixAll.ruff'
+  local function configure(scope)
+    config.setup(vim.tbl_deep_extend('force', original, { codeActions = { ruff = { [kind] = scope } } }))
+  end
+  local ok, err = pcall(function()
+    configure('each_cell')
+    h.enter_cell(2)
+    vim.lsp.buf.code_action({ context = { only = { kind } }, apply = true })
+    h.assert_true(vim.wait(5000, function() return state.cells[2].source == 'print(sys.version)' end))
+    h.assert_eq(state.cells[1].source, 'print("one")', 'Cell 1 was analyzed independently of cell 2')
+    require('ipynb.edit').global_undo(state)
+    h.assert_eq(state.cells[1].source, nb.cells[1].source)
+    h.assert_eq(state.cells[2].source, nb.cells[2].source)
+    h.exit_cell()
+
+    configure('whole_notebook')
+    vim.lsp.buf.code_action({ context = { only = { kind } }, apply = true })
+    h.assert_true(vim.wait(5000, function() return state.cells[2].source == 'print(sys.version)' end))
+    h.assert_eq(state.cells[1].source, nb.cells[1].source, 'Whole-notebook analysis sees the later use of sys')
+    h.assert_false(vim.bo[state.shadow_buf].modified)
+    require('ipynb.edit').global_undo(state)
+
+    config.setup(vim.tbl_deep_extend('force', original, { codeActions = { ruff = { quickfix = 'whole_notebook' } } }))
+    local row = require('ipynb.cells').get_content_range(state, 2)
+    vim.api.nvim_win_set_cursor(0, { row + 1, 7 })
+    vim.lsp.buf.code_action({
+      context = { only = { 'quickfix' } }, apply = true,
+      filter = function(action) return action.title:lower():find('remove unused import', 1, true) ~= nil end,
+    })
+    h.assert_true(vim.wait(5000, function() return state.cells[2].source == 'print(sys.version)' end),
+      'User-configured quickfix should execute the selected fix')
+    h.assert_eq(state.cells[1].source, nb.cells[1].source, 'A different quickfix title should be left alone')
+  end)
+  config.setup(original)
+  if not ok then error(err) end
+end)
+
+h.run_test('code_actions_stage_sequential_edits_and_cell_eof', function()
+  local stage = require('ipynb.lsp.action_edits').stage
+  local state = h.open_notebook('lsp_test.ipynb')
+  local scratch = vim.api.nvim_create_buf(false, true)
+  local client = { offset_encoding = 'utf-16' }
+  local uri = vim.uri_from_fname(state.shadow_path)
+  local function change(row, start_col, end_col, text)
+    return { textDocument = { uri = uri, version = vim.NIL }, edits = { {
+      range = { start = { line = row, character = start_col }, ['end'] = { line = row, character = end_col } },
+      newText = text,
+    } } }
+  end
+  local doc = { uri = uri, cell = 1, synthetic_eol = true }
+  local updates = {}
+  stage(state, doc, { documentChanges = {
+    change(0, 0, 0, 'XX'), change(0, 2, 3, 'D'), change(2, 0, 0, '# appended\n'),
+  } }, client, scratch, updates)
+  h.assert_eq(table.concat(updates[1], '\n'), "XXDef hello():\n    return 'Hello'\n# appended")
+
+  local cells = require('ipynb.cells')
+  local first = cells.get_content_range(state, 1)
+  local second = cells.get_content_range(state, 2)
+  local changes = { change(first, 0, 0, '# added\n'), change(second + 1, 0, 6, 'answer') }
+  updates = {}
+  stage(state, { uri = uri }, { documentChanges = changes }, client, scratch, updates)
+  h.assert_eq(updates[2][1], 'answer = hello()', 'Earlier insertion should shift the second edit')
+  changes[3] = { kind = 'delete', uri = uri }
+  updates = {}
+  h.assert_false(pcall(stage, state, { uri = uri }, { documentChanges = changes }, client, scratch, updates))
+  h.assert_true(next(updates) == nil, 'Rejected action must discard earlier batches')
+  vim.api.nvim_buf_delete(scratch, { force = true })
+end)
+
+h.run_test('each_cell_quickfix_waits_for_pushed_diagnostics', function()
+  local state = h.open_notebook('lsp_test.ipynb')
+  local first, second = state.cells[1].source, state.cells[2].source
+  local diag = { message = 'Example', range = {
+    start = { line = 0, character = 0 }, ['end'] = { line = 0, character = 3 },
+  } }
+  local opened, closed, requests = {}, {}, {}
+  local client = { id = 99991, name = 'test_push', offset_encoding = 'utf-16' }
+  function client:supports_method() return false end
+  function client:notify(method, params)
+    local uri = params.textDocument.uri
+    if method == 'textDocument/didOpen' then
+      table.insert(opened, uri)
+      local report = #opened == 1 and {} or { diag }
+      vim.defer_fn(function()
+        vim.lsp.diagnostic.on_publish_diagnostics(nil, { uri = uri, diagnostics = report }, { client_id = self.id })
+      end, 20)
+    else
+      table.insert(closed, uri)
+    end
+    return true
+  end
+  function client:request(_, params, callback)
+    local diagnostics = params.context.diagnostics
+    requests[#requests + 1] = diagnostics
+    local actions = {}
+    if #diagnostics > 0 then
+      actions[1] = { title = 'Fix', kind = 'quickfix', edit = { changes = {
+        [params.textDocument.uri] = { { range = diag.range, newText = 'new' } },
+      } } }
+    end
+    vim.schedule(function() callback(nil, actions) end)
+    return true
+  end
+  require('ipynb.lsp.document_actions').run(state, client, 'quickfix', 'each_cell')
+  h.assert_true(vim.wait(3000, function() return #closed == 2 end), 'Both diagnostic reports should complete')
+  h.assert_true(vim.deep_equal(opened, closed))
+  h.assert_eq(#requests[1], 0)
+  h.assert_true(vim.deep_equal(requests[2], { diag }))
+  h.assert_eq(state.cells[1].source, first)
+  h.assert_eq(state.cells[2].source, 'new' .. second:sub(4))
+  for _, uri in ipairs(closed) do h.assert_eq(vim.fn.bufexists(vim.uri_to_fname(uri)), 0) end
+end)
+
+h.run_test('workspace_edits_reject_shadow_before_editing_other_files', function()
+  local state = h.open_notebook('lsp_test.ipynb')
+  local external = vim.fn.tempname() .. '.py'
+  vim.fn.writefile({ 'original' }, external)
+  local uri = vim.uri_from_fname(external)
+  local shadow_uri = vim.uri_from_fname(state.shadow_path)
+  local edits = { { range = { start = { line = 0, character = 0 }, ['end'] = { line = 0, character = 8 } },
+    newText = 'changed' } }
+  local external_edit = { textDocument = { uri = uri, version = vim.NIL }, edits = edits }
+  for _, workspace_edit in ipairs({
+    { changes = { [shadow_uri] = edits, [uri] = edits } },
+    { documentChanges = { external_edit, { textDocument = { uri = shadow_uri }, edits = edits } } },
+    { documentChanges = { external_edit, { kind = 'delete', uri = shadow_uri } } },
+  }) do
+    local ok, err = pcall(vim.lsp.util.apply_workspace_edit, workspace_edit, 'utf-16')
+    h.assert_false(ok)
+    h.assert_true(tostring(err):find('cannot safely edit notebook cells', 1, true))
+  end
+  local buf = vim.uri_to_bufnr(uri)
+  vim.fn.bufload(buf)
+  h.assert_eq(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], 'original')
+  h.assert_false(vim.bo[state.shadow_buf].modified)
+  vim.lsp.util.apply_workspace_edit({ documentChanges = { external_edit } }, 'utf-16')
+  h.assert_eq(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], 'changed')
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 h.run_test('cell_completion_replaces_pending_dict_key', function()
   local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('lsp_test.ipynb')), '\n'))
   notebook.cells[1].source = 'from typing import TypedDict'

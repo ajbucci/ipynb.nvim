@@ -69,6 +69,33 @@ local function needs_client_context(ctx, method)
     or (method == 'textDocument/references' and ctx.state and not ctx.is_shadow_buf)
 end
 
+-- The shadow buffer can be hidden for its entire lifetime, so Neovim may
+-- have no diagnostic for the facade cursor when it builds CodeActionParams.
+local function needs_action_diagnostics(client, params)
+  local context = params.context
+  if not context or next(context.diagnostics or {}) then return false end
+  local configured = require('ipynb.config').get().codeActions[client.name] or {}
+  for kind, mode in pairs(configured) do
+    if mode and (kind == 'quickfix' or vim.startswith(kind, 'quickfix.')) then
+      if not context.only then return true end
+      for _, requested in ipairs(context.only) do
+        local key = require('ipynb.config').action_kind(client.name, requested)
+        if kind == key or vim.startswith(kind, key .. '.') then return true end
+      end
+    end
+  end
+  return false
+end
+
+local function action_diagnostics(params, diagnostics)
+  local function before(a, b)
+    return a.line < b.line or (a.line == b.line and a.character <= b.character)
+  end
+  return vim.tbl_filter(function(diagnostic)
+    return before(diagnostic.range.start, params.range['end']) and before(params.range.start, diagnostic.range['end'])
+  end, diagnostics)
+end
+
 ---Register an interceptor for a specific LSP method
 ---Handler signature: handler(ctx, method, params, orig_handler, client, req_bufnr) -> handled, req_id
 ---@param method string LSP method name (e.g., 'textDocument/formatting')
@@ -147,6 +174,10 @@ local function wrap_client(client, shadow_buf)
         return completion.request_from_cell(self, orig_request, state, method, params, handler)
       end
 
+      if method == 'textDocument/codeAction' and state.edit_state then
+        require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+      end
+
       if method == 'textDocument/references' then
         state.reference_origin = ctx.is_edit_buf and state.edit_state or nil
         if ctx.is_edit_buf then
@@ -158,17 +189,46 @@ local function wrap_client(client, shadow_buf)
       -- Rewrite params to point to shadow buffer
       params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
 
+      -- Only the individual client reply identifies the server that offered an action.
+      local tick = method == 'textDocument/codeAction' and vim.api.nvim_buf_get_changedtick(state.facade_buf)
+
       -- Wrap handler to rewrite URIs and context bufnr back to facade
       -- When handler is nil, vim.lsp uses the global handler - we need to wrap that too
       local orig_handler = handler or vim.lsp.handlers[method]
       if orig_handler then
         handler = function(err, result, hctx, config)
-          result = uri_mod.rewrite_result_uris(result, state, method)
+          if method == 'textDocument/codeAction' and type(result) == 'table' then
+            result = require('ipynb.lsp.workspace').code_actions(self.name, result, tick)
+          else
+            result = uri_mod.rewrite_result_uris(result, state, method)
+          end
           if hctx and not preserve_shadow_handler_context(method) then
             hctx = vim.deepcopy(hctx)
             hctx.bufnr = state.facade_buf
           end
           return orig_handler(err, result, hctx, config)
+        end
+      end
+
+      if method == 'textDocument/codeAction' and type(params) == 'table' and needs_action_diagnostics(self, params) then
+        local namespace = vim.lsp.diagnostic.get_namespace(self.id)
+        local pushed = {}
+        for _, diagnostic in ipairs(vim.diagnostic.get(state.shadow_buf, { namespace = namespace })) do
+          local original = vim.tbl_get(diagnostic, 'user_data', 'lsp')
+          if original then table.insert(pushed, original) end
+        end
+        params.context.diagnostics = action_diagnostics(params, pushed)
+        if #params.context.diagnostics == 0 and self:supports_method('textDocument/diagnostic', state.shadow_buf) then
+          return orig_request(self, 'textDocument/diagnostic', { textDocument = params.textDocument }, function(err, report, hctx)
+            if err or state_mod.get_by_facade(state.facade_buf) ~= state
+              or vim.api.nvim_buf_get_changedtick(state.facade_buf) ~= tick then
+              if handler then handler(err, {}, hctx) end
+              return
+            end
+            params.context.diagnostics = action_diagnostics(params, report and report.items or {})
+            local sent = orig_request(self, method, params, handler, state.shadow_buf)
+            if not sent and handler then handler(nil, {}, hctx) end
+          end, state.shadow_buf)
         end
       end
 
