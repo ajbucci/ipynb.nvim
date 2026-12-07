@@ -267,6 +267,53 @@ h.run_test('edit_overlay_matches_wrapped_height', function()
     string.format('Edit overlay height (%d) should match wrapped facade height (%d)', edit_height, facade_height))
 end)
 
+h.run_test('edit_overlay_tracks_output_arriving_above_it', function()
+  local state = h.open_notebook('three_cells.ipynb')
+  h.enter_cell(3)
+  local edit = state.edit_state
+  local api = vim.api
+  local output = require('ipynb.output')
+  local images = require('ipynb.images')
+  local cursor = { 2, 2 }
+  api.nvim_win_set_cursor(edit.win, cursor)
+  api.nvim_exec_autocmds('CursorMoved', { buffer = edit.buf })
+  vim.wait(20)
+  local tick = api.nvim_buf_get_changedtick(edit.buf)
+  local supports, render = images.supports_placeholders, images.get_image_virt_lines
+  -- Substitute the terminal upload only. Use the real output extmark and editor.
+  images.supports_placeholders = function() return true end
+  local rows = 3
+  images.get_image_virt_lines = function()
+    local lines = {}
+    for i = 1, rows do lines[i] = { { 'image row', 'Normal' } } end
+    return lines, rows
+  end
+  local function check_alignment()
+    assert(vim.wait(500, function()
+      vim.cmd.redraw()
+      local pos = vim.fn.screenpos(edit.parent_win, edit.start_line + 1, 1)
+      return pos.row > 0 and api.nvim_win_get_position(edit.win)[1] + 1 == pos.row
+    end), 'Edit float should follow the notebook text as output changes height')
+    h.assert_eq(api.nvim_get_current_win(), edit.win)
+    h.assert_true(state.edit_state == edit)
+    h.assert_true(vim.deep_equal(api.nvim_win_get_cursor(edit.win), cursor), 'Edit cursor moved')
+    h.assert_eq(api.nvim_buf_get_changedtick(edit.buf), tick, 'Edit text changed')
+  end
+  local ok, err = xpcall(function()
+    state.cells[2].outputs = { { output_type = 'display_data', data = { ['image/png'] = 'stub' } } }
+    output.render_outputs(state, 2)
+    check_alignment()
+    rows = api.nvim_win_get_height(edit.parent_win) + 5
+    output.render_outputs(state, 2)
+    check_alignment()
+    output.clear_outputs(state, 2)
+    check_alignment()
+  end, debug.traceback)
+  images.supports_placeholders, images.get_image_virt_lines = supports, render
+  assert(ok, err)
+  h.exit_cell()
+end)
+
 -- Open a tall cell with three rows visible, then scroll the notebook through
 -- it. Assert both the screen placement and which edit-buffer line is on top.
 h.run_test('edit_overlay_follows_notebook_viewport', function()

@@ -156,7 +156,8 @@ end
 
 ---Realign the edit overlay to its parent window or close it if detached.
 ---@param state NotebookState
-local function refresh_edit_window(state, follow_parent_cursor)
+---@param reason? 'parent_cursor'|'output'
+local function refresh_edit_window(state, reason)
   local edit = state.edit_state
   if not edit then
     return
@@ -179,18 +180,37 @@ local function refresh_edit_window(state, follow_parent_cursor)
 
   local config = require('ipynb.config').get()
   local geometry, view = edit_geometry(edit.parent_win, edit.start_line, edit.end_line, config.float.show_line_numbers)
+  if not geometry and reason == 'output' then
+    -- A tall output can push the entire cell offscreen between redraws.
+    local edit_view = vim.api.nvim_win_call(edit.win, vim.fn.winsaveview)
+    vim.api.nvim_win_call(edit.parent_win, function()
+      vim.fn.winrestview({
+        topline = edit.start_line + edit_view.topline, topfill = 0, skipcol = edit_view.skipcol,
+        lnum = edit.start_line + edit_view.lnum, col = edit_view.col,
+      })
+    end)
+    geometry, view = edit_geometry(edit.parent_win, edit.start_line, edit.end_line, config.float.show_line_numbers)
+  end
   if not geometry then
     M.close(state)
     return
   end
   sync_edit_window_chrome(edit.parent_win, edit.win, config.float.show_line_numbers)
   vim.api.nvim_win_set_config(edit.win, geometry)
-  if follow_parent_cursor then
+  if reason == 'parent_cursor' then
     local cursor = vim.api.nvim_win_get_cursor(edit.parent_win)
     local line = math.max(1, math.min(cursor[1] - edit.start_line, vim.api.nvim_buf_line_count(edit.buf)))
     vim.api.nvim_win_set_cursor(edit.win, { line, cursor[2] })
   end
   vim.api.nvim_win_call(edit.win, function() vim.fn.winrestview(view) end)
+end
+
+-- Output virtual lines can move the edited cell without triggering WinScrolled.
+function M.refresh_after_output(state, cell_idx)
+  local edit = state.edit_state
+  if edit and cell_idx < edit.cell_idx then
+    refresh_edit_window(state, 'output')
+  end
 end
 
 ---Get or create edit buffer for a cell
@@ -424,7 +444,7 @@ function M.open(state, mode)
     end_line = content_end,
     last_changedtick = vim.api.nvim_buf_get_changedtick(buf),  -- Track for spurious TextChangedI detection
   }
-  refresh_edit_window(state, true)
+  refresh_edit_window(state, 'parent_cursor')
 
   -- Re-render visuals to show active border (must be after edit_state is set)
   local visuals = require('ipynb.visuals')
@@ -654,7 +674,7 @@ function M.setup_window_sync(state)
       vim.api.nvim_win_call(edit.parent_win, function()
         vim.cmd.normal({ args = { count .. key }, bang = true })
       end)
-      refresh_edit_window(state, true)
+      refresh_edit_window(state, 'parent_cursor')
     end
     vim.keymap.set({ 'n', 'x' }, scroll, function() scroll_parent(vim.v.count1) end, opts)
     vim.keymap.set({ 'n', 'i', 'x' }, wheel, function()
@@ -698,7 +718,7 @@ function M.setup_window_sync(state)
     callback = function()
       if not vim.v.event[tostring(edit.parent_win)] then return end
       vim.schedule(function()
-        if state.edit_state == edit then refresh_edit_window(state, true) end
+        if state.edit_state == edit then refresh_edit_window(state, 'parent_cursor') end
       end)
     end,
   })

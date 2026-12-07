@@ -335,6 +335,7 @@ function M.render_outputs(state, cell_idx, skip_image_render)
       undo_restore = false,
       strict = false,
     })
+    require('ipynb.edit').refresh_after_output(state, cell_idx)
   end
 end
 
@@ -358,6 +359,7 @@ function M.clear_outputs(state, cell_idx)
   if cell.output_extmark then
     pcall(vim.api.nvim_buf_del_extmark, state.facade_buf, output_ns, cell.output_extmark)
     cell.output_extmark = nil
+    require('ipynb.edit').refresh_after_output(state, cell_idx)
   end
 
   cell.outputs = {}
