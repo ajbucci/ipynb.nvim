@@ -157,6 +157,56 @@ h.run_test('recover from a cached failed image conversion', function()
   end, true)
 end)
 
+---A notebook cell whose rendered output is a text row and 60 image rows, far
+---taller than the window
+local function cell_with_tall_output()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '# %%', 'plot()' })
+  local rows = { { { '┄┄┄┄', 'IpynbBorder' } }, { { 'Figure 1', 'IpynbOutput' } } }
+  for r = 1, 60 do
+    table.insert(rows, { { ('image row %02d'):format(r), 'IpynbImage101' } })
+  end
+  local cell = {
+    id = 'tall-output',
+    outputs = { { output_type = 'display_data', data = { ['text/plain'] = 'Figure 1' } } },
+  }
+  local ns = vim.api.nvim_create_namespace('notebook_outputs')
+  cell.output_extmark = vim.api.nvim_buf_set_extmark(buf, ns, 1, 0, { virt_lines = rows })
+  return { facade_buf = buf, cells = { cell } }
+end
+
+h.run_test('output_float_shows_rendered_rows_as_lines', function()
+  local state = cell_with_tall_output()
+  output.open_output_float(state, 1)
+  local buf = vim.api.nvim_get_current_buf()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+
+  h.assert_eq(#lines, 61, 'One line per output row, without the separator')
+  h.assert_eq(lines[1], 'Figure 1')
+  h.assert_eq(lines[61], 'image row 60')
+  local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { 2, 0 }, { 2, -1 }, { details = true })
+  h.assert_eq(marks[1] and marks[1][4].hl_group, 'IpynbImage101', 'Image rows keep their placeholder highlight')
+  h.assert_eq(vim.wo.wrap, false, 'Image rows must not wrap')
+  vim.cmd('close')
+end)
+
+h.run_test('output_float_scrolls_through_every_row', function()
+  local state = cell_with_tall_output()
+  output.open_output_float(state, 1)
+  local win = vim.api.nvim_get_current_win()
+  h.assert_true(vim.api.nvim_win_get_height(win) < 61, 'The output must be taller than the float')
+
+  for n = 1, 40 do
+    vim.cmd('exe "normal! \\<C-e>"')
+    h.assert_eq(vim.fn.winsaveview().topline, n + 1, 'Each <C-e> scrolls one output row')
+  end
+  vim.cmd('normal! gg')
+  local scroll = vim.wo.scroll
+  vim.cmd('exe "normal! \\<C-d>"')
+  h.assert_eq(vim.fn.winsaveview().topline, scroll + 1, '<C-d> scrolls half a window, not past the images')
+  vim.cmd('close')
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')

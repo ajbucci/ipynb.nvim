@@ -100,7 +100,7 @@ The cell header shows elapsed seconds while the kernel runs the cell. When it fi
 ### 5. View outputs
 
 - Outputs render inline as virtual lines below the cell
-- Use `:NotebookOutput` (default keymap: `<leader>ko`) to open the output in a floating window for easy copying
+- Use `:NotebookOutput` (default keymap: `<leader>ko`) to open a scrollable window with text and figures in output order. Use `j` and `k` to move through tall figures and `Y` to copy the text
 
 ### 6. Inspect variables
 

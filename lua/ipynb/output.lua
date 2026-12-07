@@ -395,6 +395,56 @@ function M.render_all(state)
   end
 end
 
+---Get the rows a cell's outputs render as in the notebook, without the
+---separator above them. Image rows hold placeholders for placements that
+---already exist, so they show the same images wherever they are drawn.
+---@param state NotebookState
+---@param cell table Cell object
+---@return table[] rows Each a list of { text, hl_group } chunks
+local function get_output_rows(state, cell)
+  if not cell.output_extmark then
+    return {}
+  end
+  local ok, mark = pcall(vim.api.nvim_buf_get_extmark_by_id, state.facade_buf, output_ns, cell.output_extmark, {
+    details = true,
+  })
+  local rows = ok and mark[3] and mark[3].virt_lines or {}
+  local first = rows[1] and rows[1][1]
+  if first and first[2] == 'IpynbBorder' then
+    rows = vim.list_slice(rows, 2)
+  end
+  return rows
+end
+
+---Write output rows into a buffer, one line per row, keeping their highlights
+---@param buf number
+---@param rows table[] Rows from get_output_rows
+---@return boolean has_images Whether any row is an image placeholder
+local function set_rows(buf, rows)
+  local lines, marks = { '' }, {}
+  local has_images = false
+  for row, chunks in ipairs(rows) do
+    if row > 1 then lines[#lines + 1] = '' end
+    for _, chunk in ipairs(chunks) do
+      local groups = type(chunk[2]) == 'table' and chunk[2] or { chunk[2] }
+      for index, text in ipairs(vim.split(chunk[1], '\n', { plain = true })) do
+        if index > 1 then lines[#lines + 1] = '' end
+        local col = #lines[#lines]
+        lines[#lines] = lines[#lines] .. text
+        for _, group in ipairs(groups) do
+          marks[#marks + 1] = { #lines - 1, col, col + #text, group }
+          if group:match('^IpynbImage') then has_images = true end
+        end
+      end
+    end
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  for _, mark in ipairs(marks) do
+    vim.api.nvim_buf_set_extmark(buf, output_ns, mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
+  end
+  return has_images
+end
+
 ---Open cell output in a floating buffer for copying/inspection
 ---@param state NotebookState
 ---@param cell_idx number|nil Cell index (nil = current cell)
@@ -423,16 +473,27 @@ function M.open_output_float(state, cell_idx)
     return
   end
 
-  -- Build plain text output
+  -- Plain text output, for yanking
   local lines = M.build_output_text(cell)
-  if #lines == 0 then
+
+  -- The float shows the rendered rows (text and images) as real lines, so
+  -- the cursor can step through output taller than a window: as virtual
+  -- lines in the notebook, Neovim skips such output whole when scrolling.
+  local rows = get_output_rows(state, cell)
+  if #rows == 0 and #lines == 0 then
     vim.notify('No text output for this cell', vim.log.levels.INFO)
     return
   end
 
   -- Create buffer for output
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  local has_images = false
+  if #rows > 0 then
+    has_images = set_rows(buf, rows)
+  else
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  end
+  local shown = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 
   -- Buffer settings
   vim.bo[buf].buftype = 'nofile'
@@ -442,11 +503,12 @@ function M.open_output_float(state, cell_idx)
 
   -- Calculate float dimensions
   local width = math.min(100, math.floor(vim.o.columns * 0.8))
-  local height = math.min(#lines + 2, math.floor(vim.o.lines * 0.7))
+  -- Images are sized to the notebook window, so give them most of the screen
+  local height = math.min(#shown + 2, math.floor(vim.o.lines * (has_images and 0.9 or 0.7)))
 
   -- Find max line width for better sizing
   local max_line_width = 0
-  for _, line in ipairs(lines) do
+  for _, line in ipairs(shown) do
     max_line_width = math.max(max_line_width, vim.fn.strdisplaywidth(line))
   end
   width = math.min(math.max(width, max_line_width + 4), vim.o.columns - 4)
@@ -469,7 +531,8 @@ function M.open_output_float(state, cell_idx)
   })
 
   -- Window settings
-  vim.wo[win].wrap = true
+  -- A wrapped placeholder row would split its image across two rows
+  vim.wo[win].wrap = not has_images
   vim.wo[win].cursorline = true
   vim.wo[win].number = true
 
