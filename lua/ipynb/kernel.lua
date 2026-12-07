@@ -151,20 +151,35 @@ local function start_execution_clock(state, msg)
   vim.defer_fn(tick, 1000)
 end
 
-local function update_execution(state, msg)
+local function redraw_execution(state)
   vim.schedule(function()
-    local _, cell = resolve_message_cell(state, msg)
-    if not cell or cell.type ~= "code" then
-      return
+    if state.facade_buf and vim.api.nvim_buf_is_loaded(state.facade_buf) then
+      require("ipynb.visuals").render_all(state)
     end
-    if msg.type == "status" then
-      cell.execution_state = msg.state
-      cell.execution_duration_ms = msg.duration_ms
-    else
-      cell.execution_count = msg.execution_count
-    end
-    require("ipynb.visuals").render_all(state)
   end)
+end
+
+local function reset_execution(state)
+  state.kernel.execution_state = "idle"
+  state.kernel.pending_cells = {}
+  for _, cell in ipairs(state.cells or {}) do
+    if cell.execution_state == "busy" or cell.execution_state == "queued" then
+      cell.execution_state = "idle"
+    end
+  end
+  redraw_execution(state)
+end
+
+local function update_execution(state, msg)
+  local _, cell = resolve_message_cell(state, msg)
+  if not cell or cell.type ~= "code" then return end
+  if msg.type == "status" then
+    cell.execution_state = msg.state
+    cell.execution_duration_ms = msg.duration_ms
+  else
+    cell.execution_count = msg.execution_count
+  end
+  redraw_execution(state)
 end
 
 ---Set the notebook language (updates metadata, treesitter, and LSP)
@@ -313,16 +328,14 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "interrupted" then
-    kernel.execution_state = "idle"
-    kernel.pending_cells = {}
+    reset_execution(state)
     close_input_prompt(state)
     vim.schedule(function()
       vim.notify("Kernel interrupted", vim.log.levels.INFO)
     end)
 
   elseif msg_type == "restarted" then
-    kernel.execution_state = "idle"
-    kernel.pending_cells = {}
+    reset_execution(state)
     close_input_prompt(state)
     vim.schedule(function()
       vim.notify("Kernel restarted", vim.log.levels.INFO)
@@ -330,8 +343,7 @@ local function handle_message(state, msg)
 
   elseif msg_type == "shutdown" then
     kernel.connected = false
-    kernel.execution_state = "idle"
-    kernel.pending_cells = {}
+    reset_execution(state)
     close_input_prompt(state)
 
   elseif msg_type == "error" then
@@ -499,6 +511,7 @@ function M.start_bridge(state, python_path)
       end
       state.kernel.job_id = nil
       state.kernel.connected = false
+      reset_execution(state)
       vim.schedule(function()
         close_input_prompt(state)
         if code ~= 0 then
@@ -723,6 +736,7 @@ function M.shutdown(state)
   end
   if state.kernel then
     state.kernel.connected = false
+    reset_execution(state)
   end
 end
 

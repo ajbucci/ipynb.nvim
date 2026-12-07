@@ -72,4 +72,14 @@ h.run_test('late bridge exit leaves the replacement kernel attached', function()
   assert(intact, 'old bridge detached the replacement')
 end)
 
+h.run_test('shutdown clears active indicators and live clocks', function()
+  local state = notebook()
+  state.kernel = { pending_cells = { [state.cells[2].id] = { started_ns = 1 } }, connected = true }
+  state.cells[1].execution_state = 'queued'
+  state.cells[2].execution_state = 'busy'
+  require('ipynb.kernel').shutdown(state)
+  assert(state.cells[1].execution_state == 'idle' and state.cells[2].execution_state == 'idle')
+  assert(next(state.kernel.pending_cells) == nil)
+end)
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end
