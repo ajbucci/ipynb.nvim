@@ -730,8 +730,19 @@ end
 function M.shutdown(state)
   close_input_prompt(state)
   if state.kernel and state.kernel.job_id then
-    send_command(state, { action = "shutdown" })
-    vim.fn.jobstop(state.kernel.job_id)
+    local job = state.kernel.job_id
+    -- Closing stdin ends the bridge's command loop, and on its way out it
+    -- kills the kernel's process group. Stopping only the bridge is not
+    -- enough: jupyter_client starts the kernel in its own session, and a
+    -- kernel stuck holding the GIL never notices its bridge is gone.
+    pcall(vim.fn.chanclose, job, "stdin")
+    -- A bridge busy in a blocking call (still starting the kernel, say) reads
+    -- the EOF late: SIGTERM it then, which it handles the same way.
+    vim.defer_fn(function()
+      if vim.fn.jobwait({ job }, 0)[1] == -1 then
+        pcall(vim.fn.jobstop, job)
+      end
+    end, 3000)
     state.kernel.job_id = nil
   end
   if state.kernel then

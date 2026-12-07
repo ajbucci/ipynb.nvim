@@ -8,6 +8,7 @@ Uses jupyter_client to manage kernel connections.
 
 from datetime import datetime
 import json
+import signal
 import sys
 import threading
 import queue
@@ -42,6 +43,8 @@ class KernelBridge:
         self.stdin_thread: Optional[threading.Thread] = None
         self.pending_input_requests: Dict[str, Dict[str, Any]] = {}
         self.running = True
+        self.shutting_down = False
+        self.owns_kernel = False
         self.output_queue = queue.Queue()
 
     def send_message(self, msg: Dict[str, Any]):
@@ -53,6 +56,7 @@ class KernelBridge:
         try:
             self.kernel_name = kernel_name
             self.kernel_manager = jupyter_client.KernelManager(kernel_name=kernel_name)
+            self.owns_kernel = True
             self.kernel_manager.start_kernel()
             self.kernel_client = self.kernel_manager.client()
             self.kernel_client.start_channels()
@@ -385,16 +389,29 @@ class KernelBridge:
 
     def shutdown(self):
         """Shutdown the kernel."""
+        if self.shutting_down:
+            return
+        self.shutting_down = True
         self.running = False
         self.pending_input_requests.clear()
-        if self.kernel_client:
-            self.kernel_client.stop_channels()
-        if self.kernel_manager:
+        # Kill the kernel first, so nothing below can keep it alive. now=True
+        # sends SIGKILL to its process group, which also stops a kernel stuck
+        # holding the GIL; kernels we only connected to are not ours to kill,
+        # and jupyter_client leaves them running.
+        if self.owns_kernel and self.kernel_manager:
             try:
                 self.kernel_manager.shutdown_kernel(now=True)
             except Exception:
                 pass
-        self.send_message({"type": "shutdown"})
+        if self.kernel_client:
+            try:
+                self.kernel_client.stop_channels()
+            except Exception:
+                pass
+        try:
+            self.send_message({"type": "shutdown"})
+        except (BrokenPipeError, OSError):
+            pass  # Neovim already closed our stdout
 
     def input_reply(self, request_id: str, value: str):
         """Send stdin reply for a pending input request."""
@@ -533,6 +550,19 @@ class KernelBridge:
 def main():
     """Main entry point - read commands from stdin, send responses to stdout."""
     bridge = KernelBridge()
+
+    # jupyter_client starts the kernel in its own session, so a signal that
+    # stops the bridge never reaches the kernel, and a kernel stuck holding
+    # the GIL cannot notice its parent is gone. Turn SIGTERM (jobstop, and
+    # Neovim stopping its jobs on exit) and SIGHUP into a normal exit instead,
+    # so the finally below still shuts the kernel down.
+    def exit_on_signal(signum, frame):
+        if not bridge.shutting_down:
+            raise SystemExit(0)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), exit_on_signal)
 
     # Signal ready
     bridge.send_message({"type": "ready"})
