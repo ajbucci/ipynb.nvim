@@ -55,4 +55,21 @@ h.run_test('which-key descriptions belong to the notebook buffer', function()
   for _, spec in ipairs(specs) do h.assert_eq(spec.buffer, state.facade_buf) end
 end)
 
+h.run_test('late bridge exit leaves the replacement kernel attached', function()
+  local state = notebook()
+  local start = vim.fn.jobstart
+  local opts
+  vim.fn.jobstart = function(_, callbacks) opts = callbacks return 123 end
+  local ok, started = pcall(require('ipynb.kernel').start_bridge, state, vim.v.progpath)
+  vim.fn.jobstart = start
+  assert(ok and started)
+  state.kernel.job_id = 124
+  state.kernel.connected = true
+  opts.on_stdout(123, { '{"type":"shutdown"}', '' })
+  opts.on_exit(123, 0)
+  local intact = state.kernel.job_id == 124 and state.kernel.connected
+  state.kernel.job_id = nil
+  assert(intact, 'old bridge detached the replacement')
+end)
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end

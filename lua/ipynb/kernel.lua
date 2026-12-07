@@ -464,9 +464,14 @@ function M.start_bridge(state, python_path)
   -- partial line, the last element starts the next one.
   local stdout_pending = ""
   local job_id = vim.fn.jobstart(cmd, {
-    on_stdout = function(_, data, _)
+    on_stdout = function(job, data, _)
       data[1] = stdout_pending .. (data[1] or "")
       stdout_pending = table.remove(data) or ""
+      -- Drop the last words of a bridge being shut down (its "shutdown"
+      -- message would mark a newer kernel disconnected).
+      if not (state.kernel and state.kernel.job_id == job) then
+        return
+      end
       for _, line in ipairs(data) do
         if line ~= "" then
           local ok, msg = pcall(vim.json.decode, line)
@@ -485,11 +490,15 @@ function M.start_bridge(state, python_path)
         end
       end
     end,
-    on_exit = function(_, code, _)
-      if state.kernel then
-        state.kernel.job_id = nil
-        state.kernel.connected = false
+    on_exit = function(job, code, _)
+      -- A bridge being shut down exits after M.shutdown has already let go of
+      -- it, possibly after a new kernel was started for the notebook: only
+      -- the current bridge may reset the notebook's kernel state.
+      if not (state.kernel and state.kernel.job_id == job) then
+        return
       end
+      state.kernel.job_id = nil
+      state.kernel.connected = false
       vim.schedule(function()
         close_input_prompt(state)
         if code ~= 0 then
