@@ -459,10 +459,11 @@ h.run_test('find_references_from_facade', function()
   h.assert_true(got_result, 'Should get references response')
   h.assert_true(references_result and #references_result >= 2, 'Expected definition and usage')
   local target = references_result[1]
-  h.assert_eq(target.uri, vim.uri_from_fname(state.shadow_path), 'Preview should resolve to a file')
+  local item = vim.lsp.util.locations_to_items({ target }, 'utf-16')[1]
+  h.assert_eq(item.filename, vim.api.nvim_buf_get_name(state.facade_buf), 'Picker should name the notebook')
+  h.assert_eq(vim.uri_to_bufnr(target.uri), state.facade_buf)
   local row = target.range.start.line + 1
-  local disk_line = vim.fn.readfile(vim.uri_to_fname(target.uri))[row]
-  h.assert_true(disk_line:find('hello', 1, true) ~= nil, 'Disk preview should contain source code')
+  h.assert_true(item.text:find('hello', 1, true) ~= nil, 'Picker should contain the referenced source line')
 
   -- A buffer-based picker caches the ID, hides its preview for zero matches,
   -- then shows the same ID again when the filter is cleared.
@@ -471,7 +472,7 @@ h.run_test('find_references_from_facade', function()
     local preview = vim.api.nvim_open_win(buf, false, {
       relative = 'editor', row = 0, col = 0, width = 30, height = 3, style = 'minimal',
     })
-    h.assert_eq(vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1], disk_line)
+    h.assert_eq(vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1], item.text)
     vim.api.nvim_win_close(preview, true)
   end
   vim.cmd('split')
@@ -518,23 +519,89 @@ h.run_test('find_references_from_edit', function()
   local state = h.get_state()
   local definition, usage
   for _, location in ipairs(references_result) do
-    h.assert_eq(location.uri, vim.uri_from_fname(state.shadow_path))
+    h.assert_eq(location.uri, vim.uri_from_bufnr(state.facade_buf))
     if location.range.start.character == 4 then definition = location else usage = location end
   end
   h.assert_true(definition and usage, 'Expected references in both fixture cells')
+  local origin = state.edit_state
+  local preview = vim.api.nvim_open_win(state.facade_buf, true, {
+    relative = 'editor', row = 0, col = 0, width = 30, height = 3, style = 'minimal',
+  })
+  vim.api.nvim_win_close(preview, true)
+  h.assert_eq(state.edit_state, origin, 'Previewing the notebook should preserve the cell editor')
+  h.assert_eq(vim.api.nvim_get_current_win(), origin.win)
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   vim.lsp.util.show_document(definition, 'utf-16', { focus = true })
   h.assert_true(vim.wait(1000, function()
     return vim.api.nvim_get_current_buf() == edit_buf and vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 4 })
   end), 'Same-cell selection should focus the original editor at the reference')
 
+  h.assert_eq(vim.api.nvim_get_current_win(), origin.win, 'Keep the original cell window on a same-cell jump')
+
   local replies = vim.lsp.buf_request_sync(edit_buf, 'textDocument/references', params, 5000)
   h.assert_true(replies and next(replies), 'Second lookup should complete')
+  -- Filename-based pickers run :edit and then position the cursor.
+  vim.cmd.edit(vim.fn.fnameescape(vim.api.nvim_buf_get_name(state.facade_buf)))
+  vim.api.nvim_win_set_cursor(0, { definition.range.start.line + 1, definition.range.start.character })
+  h.assert_true(vim.wait(1000, function()
+    return vim.api.nvim_get_current_buf() == edit_buf and vim.deep_equal(vim.api.nvim_win_get_cursor(0), { 1, 4 })
+  end), 'A filename jump within the same cell should resume editing')
+
+  h.assert_eq(vim.api.nvim_get_current_win(), origin.win, 'Filename-based jumps should also retain the window')
+
+  replies = vim.lsp.buf_request_sync(edit_buf, 'textDocument/references', params, 5000)
+  h.assert_true(replies and next(replies), 'Cross-cell lookup should complete')
   vim.lsp.util.show_document(usage, 'utf-16', { focus = true })
   h.assert_true(vim.wait(1000, function()
     return vim.api.nvim_get_current_buf() == state.facade_buf and not state.edit_state
   end), 'Cross-cell selection should focus the notebook')
   h.assert_true(vim.deep_equal(vim.api.nvim_win_get_cursor(0), { usage.range.start.line + 1, usage.range.start.character }))
+end)
+
+h.run_test('reference_mapping_runs_from_notebook_and_keeps_cell_window', function()
+  h.open_notebook('lsp_test.ipynb')
+  local state = h.get_state()
+  local seen
+  vim.keymap.set('n', 'gr', function()
+    seen = { vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win(), vim.api.nvim_win_get_cursor(0) }
+  end, { buffer = state.facade_buf })
+  h.enter_cell(2)
+  local edit = state.edit_state
+  vim.api.nvim_win_set_cursor(edit.win, { 1, 4 })
+  vim.cmd.normal({ args = { 'gr' } })
+  h.assert_true(vim.deep_equal(seen, { state.facade_buf, edit.parent_win, { edit.start_line + 1, 4 } }),
+    'The configured notebook mapping should see the absolute notebook cursor')
+  h.assert_eq(vim.api.nvim_get_current_win(), edit.win, 'A lookup without a jump should retain focus')
+  h.assert_eq(state.edit_state, edit)
+end)
+
+h.run_test('references_hide_internal_buffers_and_keep_notebook_rows', function()
+  local function open_copy(name)
+    local path = vim.fn.tempname() .. name .. '.ipynb'
+    vim.fn.writefile(vim.fn.readfile(h.fixture_path('lsp_test.ipynb')), path)
+    return h.open_notebook_path(path)
+  end
+  local other = open_copy('other')
+  h.enter_cell(1)
+  local hidden_editor = vim.uri_from_bufnr(h.get_edit_buf())
+  h.exit_cell()
+  local state = open_copy('my # notebook')
+  h.enter_cell(2)
+  local notebook = vim.uri_from_bufnr(state.facade_buf)
+  local function location(uri, row)
+    return { uri = uri, range = { start = { line = row, character = 3 }, ['end'] = { line = row, character = 7 } } }
+  end
+  local library = location('file:///library/axes.py', 1532)
+  local other_cell = location('file:///unopened.ipynb#0', 14)
+  local refs = {
+    location(notebook .. '#0', 14), library, location(vim.uri_from_fname(state.shadow_path), 21),
+    location(vim.uri_from_bufnr(h.get_edit_buf()), 14), location(hidden_editor, 1),
+    location(vim.uri_from_fname(other.shadow_path), 8), other_cell,
+  }
+  local result = require('ipynb.lsp.uri').rewrite_result_uris(refs, state, 'textDocument/references')
+  h.assert_true(vim.deep_equal(result, {
+    library, location(notebook, 21), location(vim.uri_from_bufnr(other.facade_buf), 8), other_cell,
+  }), 'Only notebook rows and external references should reach the picker')
 end)
 
 h.run_test('ruff_organizes_live_notebook_in_one_undo', function()

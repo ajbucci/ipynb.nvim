@@ -218,6 +218,9 @@ function M.create_shadow(state)
 
       -- Emit LspAttach for facade buffer
       emit_for_buf(state.facade_buf)
+      if state.edit_state and state.cells[state.edit_state.cell_idx].type == 'code' then
+        require('ipynb.lsp.references').setup_keys(state)
+      end
 
       -- Edit buffers already fire LspAttach in edit.lua (see M.fire_lsp_attach).
     end,

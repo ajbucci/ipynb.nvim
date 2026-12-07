@@ -477,6 +477,10 @@ function M.open(state, mode)
     M.fire_lsp_attach(state, buf)
   end
 
+  if cell.type == 'code' then
+    require('ipynb.lsp.references').setup_keys(state)
+  end
+
   -- Setup LSP completion and diagnostics for code cells
   local lsp_mod = require('ipynb.lsp')
   lsp_mod.setup_completion(state)
@@ -702,8 +706,15 @@ function M.setup_window_sync(state)
 
   vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter' }, {
     group = group,
-    buffer = state.facade_buf,
-    callback = function()
+    callback = function(args)
+      local win = vim.api.nvim_get_current_win()
+      local origin = state.reference_origin
+      if origin and origin.edit == edit and (win == edit.win or win == edit.parent_win) then
+        vim.schedule(function() require('ipynb.lsp.references').finish_jump(state, origin, win) end)
+        return
+      end
+      if args.buf ~= state.facade_buf or vim.wo[win].previewwindow then return end
+      if vim.api.nvim_win_get_config(win).relative ~= '' and win ~= edit.win then return end
       if state.edit_state == edit then M.close(state) end
     end,
   })
@@ -914,11 +925,7 @@ function M.setup_edit_keymaps(state)
   -- Setup auto-hover on CursorHold for edit buffer
   require('ipynb.inspector').setup_auto_hover(state, buf)
 
-  -- NOTE: No custom LSP keymaps here. User's keymaps (gd, gr, K, etc.) work
-  -- transparently through the LSP proxy in lsp.lua which wraps:
-  -- - vim.lsp.util.make_position_params (rewrites URI and line offset)
-  -- - vim.lsp.get_clients (returns shadow buffer's clients)
-  -- - vim.lsp.buf_request (redirects to shadow buffer)
+
 end
 
 ---Perform global undo or redo on facade buffer and refresh edit buffer

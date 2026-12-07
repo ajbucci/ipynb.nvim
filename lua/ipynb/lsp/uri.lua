@@ -93,15 +93,47 @@ function M.cleanup_preview_buffers(state)
   end)
 end
 
+-- References may span multiple open notebooks. Only their shadow documents
+-- use notebook-wide coordinates. Saved cell fragments and edit buffers have
+-- cell-relative rows and can contain older copies of the same references.
+local function notebook_references(locations)
+  local notebooks, shadows, editors = {}, {}, {}
+  for _, notebook in pairs(require('ipynb.state').notebooks) do
+    if notebook.shadow_path then
+      local uri = vim.uri_from_bufnr(notebook.facade_buf)
+      notebooks[uri] = true
+      shadows[vim.uri_from_fname(notebook.shadow_path)] = uri
+    end
+  end
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.b[buf].ipynb_is_edit_buffer then editors[vim.uri_from_bufnr(buf)] = true end
+  end
+
+  local result = {}
+  for _, location in ipairs(locations) do
+    local uri = location.uri
+    if not editors[uri] and not notebooks[uri:match('^(.-)#%d+$')] then
+      if shadows[uri] then
+        location = vim.tbl_extend('force', location, { uri = shadows[uri] })
+      end
+      table.insert(result, location)
+    end
+  end
+  return result
+end
+
 ---Recursively rewrite URIs in LSP results from shadow to facade
 ---@param result any LSP result (can be table, array, or primitive)
 ---@param state NotebookState
 ---@param method string|nil LSP method name (to determine URI scheme)
 ---@return any
 function M.rewrite_result_uris(result, state, method)
-  -- Reference pickers can read the line-aligned shadow directly from disk.
-  if method == 'textDocument/references' or not result or type(result) ~= 'table' then
+  if not result or type(result) ~= 'table' then
     return result
+  end
+
+  if method == 'textDocument/references' then
+    return notebook_references(result)
   end
 
   if method == 'textDocument/codeAction' or method == 'codeAction/resolve' then

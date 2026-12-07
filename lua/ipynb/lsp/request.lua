@@ -105,7 +105,9 @@ function M.register_interceptor(method, handler)
   table.insert(interceptors[method], handler)
 end
 
--- Track which clients we've already wrapped (to avoid double-wrapping)
+-- Some pickers build params in the notebook window, then omit the request
+-- buffer when dispatching asynchronously from the cell editor.
+local position_buffers = setmetatable({}, { __mode = 'k' })
 local wrapped_clients = setmetatable({}, { __mode = 'k' })
 
 ---Wrap a client's methods to redirect buffer checks/requests to shadow buffer
@@ -155,6 +157,9 @@ local function wrap_client(client, shadow_buf)
   client.request = function(self, method, params, handler, req_bufnr)
     -- Resolve the buffer number
     local bufnr = util.resolve_bufnr(req_bufnr)
+    if method == 'textDocument/references' and (not req_bufnr or req_bufnr == 0) then
+      bufnr = position_buffers[params] or bufnr
+    end
     local ctx = util.get_buffer_context(bufnr, state_mod)
     local state = ctx.state
 
@@ -179,11 +184,10 @@ local function wrap_client(client, shadow_buf)
       end
 
       if method == 'textDocument/references' then
-        state.reference_origin = ctx.is_edit_buf and state.edit_state or nil
+        state.reference_origin = not ctx.is_shadow_buf and state.edit_state and { edit = state.edit_state } or nil
         if ctx.is_edit_buf then
           require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
         end
-        require('ipynb.lsp.shadow').flush_shadow_write(state)
       end
 
       -- Rewrite params to point to shadow buffer
@@ -293,6 +297,7 @@ function M.install()
     if state and state.shadow_path then
       params = vim.deepcopy(params)
       params.textDocument.uri = vim.uri_from_fname(state.shadow_path)
+      position_buffers[params] = bufnr
       return params
     end
 

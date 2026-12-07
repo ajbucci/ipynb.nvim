@@ -65,6 +65,29 @@ if not HAS_LSP then
   vim.cmd('qa!')
 end
 
+h.run_test('references_from_edit_use_the_notebook_with_gopls', function()
+  h.open_notebook('lsp_test_go.ipynb')
+  h.assert_true(wait_for_lsp(), 'gopls should attach')
+  local state = h.get_state()
+  local result
+  vim.keymap.set('n', 'gr', function()
+    vim.lsp.buf.references({ includeDeclaration = true }, { on_list = function(list) result = list end })
+  end, { buffer = state.facade_buf })
+  h.enter_cell(1)
+  local edit = state.edit_state
+  vim.api.nvim_win_set_cursor(edit.win, { 8, 14 })
+  vim.cmd.normal({ args = { 'gr' } })
+  h.assert_true(vim.wait(10000, function() return result ~= nil end), 'Should find references to add')
+  h.assert_eq(result.context.bufnr, state.facade_buf)
+  local rows = {}
+  for _, item in ipairs(result.items) do
+    h.assert_eq(item.filename, vim.api.nvim_buf_get_name(state.facade_buf))
+    rows[item.lnum] = true
+  end
+  h.assert_true(rows[edit.start_line + 3] and rows[edit.start_line + 8], 'Expected the definition and the call')
+  h.assert_eq(vim.api.nvim_get_current_win(), edit.win)
+end)
+
 h.run_test('hover_from_edit_go', function()
   h.open_notebook('lsp_test_go.ipynb')
   h.assert_true(wait_for_lsp(), 'LSP should attach')
