@@ -28,4 +28,21 @@ h.run_test('reload renders saved output only once', function()
   h.assert_eq(#api.nvim_buf_get_extmarks(state.facade_buf, ns, 0, -1, {}), 1)
 end)
 
+h.run_test('shadow requests use the resolved buffer path', function()
+  local dir = vim.fn.tempname()
+  local link = dir .. '-link'
+  vim.fn.mkdir(dir)
+  assert(vim.uv.fs_symlink(dir, link, { dir = true }))
+  local shadow = require('ipynb.config').get().shadow
+  local location = shadow.location
+  shadow.location = 'temp'
+  local original = vim.fn.tempname
+  vim.fn.tempname = function() return link .. '/notebook' end
+  local ok, state = pcall(h.open_notebook, 'three_cells.ipynb')
+  vim.fn.tempname = original
+  shadow.location = location
+  assert(ok, state)
+  h.assert_eq(state.shadow_path, api.nvim_buf_get_name(state.shadow_buf))
+end)
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end
