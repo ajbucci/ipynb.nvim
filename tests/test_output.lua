@@ -147,6 +147,16 @@ h.run_test('image transfer source survives a placement redraw', function()
   end)
 end)
 
+h.run_test('recover from a cached failed image conversion', function()
+  with_image_backend(function(render, clear, paths)
+    assert(render(), 'a path cached as failed needs a fresh image object')
+    clear()
+    assert(render())
+    assert(#paths == 2, 'redraw should reuse the recovered path')
+    clear()
+  end, true)
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')

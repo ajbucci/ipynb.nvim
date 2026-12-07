@@ -203,27 +203,30 @@ local function write_binary_file(path, data)
 	return ok_write == #data
 end
 
--- Storage for snacks Image objects (keep them alive for the terminal protocol)
-local image_cache = {} ---@type table<string, snacks.Image>
+-- Snacks remembers failed conversions by path. Remember the most recent
+-- generation so future renders reuse a successful retry.
+local generations = {}
 
----Get or create a snacks Image object for a file path
----@param path string Path to image file
----@return snacks.Image|nil
-local function get_or_create_image(path)
-	if image_cache[path] then
-		return image_cache[path]
+local function load_image(Snacks, base, ext, content)
+	local generation = generations[base] or 0
+	for attempt = 1, 2 do
+		local suffix = generation == 0 and "" or ("-" .. generation)
+		local path = base .. suffix .. "." .. ext
+		if not vim.uv.fs_stat(path) and not write_binary_file(path, content) then
+			vim.uv.fs_unlink(path)
+			return
+		end
+		local img = Snacks.image.image.new(path)
+		if img then
+			local ready = vim.wait(500, function()
+				return img:failed() or (img:ready() and img.info and img.info.size
+					and img.info.size.width and img.info.size.height)
+			end, 10)
+			if ready and not img:failed() then return img, path end
+		end
+		generation = generation + 1
+		generations[base] = generation
 	end
-
-	local ok, Snacks = pcall(require, "snacks")
-	if not ok then
-		return nil
-	end
-
-	local img = Snacks.image.image.new(path)
-	if img then
-		image_cache[path] = img
-	end
-	return img
 end
 
 --------------------------------------------------------------------------------
@@ -339,41 +342,9 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	local cache_dir = get_cache_dir()
 	local ext = MIME_EXTENSIONS[mime] or "png"
 	local data_hash = vim.fn.sha256(image_data)
-	local filename = data_hash .. "." .. ext
-	local path = cache_dir .. "/" .. filename
-
-	if not vim.uv.fs_stat(path) and not write_binary_file(path, file_content) then
-		return nil, 0
-	end
-
-	-- File content may have changed between executions for the same cell/image index.
-	-- Drop cached object so snacks reloads fresh bytes from disk.
-	image_cache[path] = nil
-
-	-- Get or create snacks Image (handles sending image data to terminal)
-	local img = get_or_create_image(path)
-	if not img then
-		return nil, 0
-	end
-
-	-- Wait for image to be ready (it may need conversion)
-	local ready = vim.wait(500, function()
-		return img:ready() or img:failed()
-	end, 10)
-
-	if not ready or img:failed() then
-		return nil, 0
-	end
-
-	-- Get dimensions from snacks' converted image
-	local native_width_px, native_height_px
-	if img.info and img.info.size then
-		native_width_px = img.info.size.width
-		native_height_px = img.info.size.height
-	end
-	if not native_width_px or not native_height_px then
-		return nil, 0
-	end
+	local img, path = load_image(Snacks, cache_dir .. "/" .. data_hash, ext, file_content)
+	if not img then return nil, 0 end
+	local native_width_px, native_height_px = img.info.size.width, img.info.size.height
 	local native_width_cells, native_height_cells = pixels_to_cells(native_width_px, native_height_px)
 
 	-- Get config for size limits
@@ -470,9 +441,6 @@ function M.clear_images(state, cell_id)
 	local ok, Snacks = pcall(require, "snacks")
 	if ok and Snacks.image and Snacks.image.terminal then
 		for _, entry in ipairs(state.images[cell_id]) do
-			if entry.path then
-				image_cache[entry.path] = nil
-			end
 			if entry.img and entry.placement_id then
 				pcall(Snacks.image.terminal.request, {
 					a = "d",
