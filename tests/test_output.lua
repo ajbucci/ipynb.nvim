@@ -104,6 +104,49 @@ h.run_test('clear_outputs_resets_stream_cursor_state', function()
   h.assert_eq(cell._stream_state, nil)
 end)
 
+local function with_image_backend(callback, fail_first)
+  local images = require('ipynb.images')
+  local state = { facade_buf = vim.api.nvim_get_current_buf() }
+  local cell = { id = 'image-cache' }
+  local output = { output_type = 'display_data', data = { ['image/svg+xml'] = '<svg/>' } }
+  local loaded, paths = {}, {}
+  local old_snacks, supports = package.loaded.snacks, images.supports_placeholders
+  images.supports_placeholders = function() return true end
+  package.loaded.snacks = { image = {
+    terminal = { size = function() return {} end, request = function() end },
+    image = { new = function(path)
+      if not loaded[path] then
+        table.insert(paths, path)
+        local failed = fail_first and #paths == 1
+        loaded[path] = {
+          id = #paths, info = { size = { width = 8, height = 16 } },
+          failed = function() return failed end, ready = function() return not failed end,
+        }
+      end
+      return loaded[path]
+    end },
+  } }
+  local ok, err = xpcall(function()
+    callback(function() return images.get_image_virt_lines(state, cell, output, 1) end,
+      function() images.clear_images(state, cell.id) end, paths)
+  end, debug.traceback)
+  package.loaded.snacks, images.supports_placeholders = old_snacks, supports
+  assert(ok, err)
+end
+
+h.run_test('image transfer source survives a placement redraw', function()
+  with_image_backend(function(render, clear, paths)
+    assert(render())
+    local path = paths[1]
+    clear()
+    assert(vim.fn.filereadable(path) == 1, 'Kitty may still be reading this path')
+    assert(vim.uv.fs_utime(path, 100, 100))
+    assert(render())
+    assert(vim.uv.fs_stat(path).mtime.sec == 100, 'redraw rewrote image in place')
+    clear()
+  end)
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')

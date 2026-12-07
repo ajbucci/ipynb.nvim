@@ -158,11 +158,20 @@ end
 
 ---Get the cache directory for images
 ---@return string
+local session_dirs = {}
 local function get_cache_dir()
 	local config = require("ipynb.config").get()
 	local dir = config.images and config.images.cache_dir or (vim.fn.stdpath("cache") .. "/ipynb.nvim")
-	vim.fn.mkdir(dir, "p")
-	return dir
+	if not session_dirs[dir] then
+		vim.fn.mkdir(dir, "p")
+		local session = assert(vim.uv.fs_mkdtemp(dir .. "/session-XXXXXX"))
+		session_dirs[dir] = session
+		vim.api.nvim_create_autocmd("VimLeavePre", {
+			once = true,
+			callback = function() vim.fn.delete(session, "rf") end,
+		})
+	end
+	return session_dirs[dir]
 end
 
 ---Decode base64 data
@@ -191,7 +200,7 @@ local function write_binary_file(path, data)
 
 	local ok_write = uv.fs_write(fd, data, 0)
 	uv.fs_close(fd)
-	return ok_write ~= nil
+	return ok_write == #data
 end
 
 -- Storage for snacks Image objects (keep them alive for the terminal protocol)
@@ -329,11 +338,11 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	-- Write to cache file
 	local cache_dir = get_cache_dir()
 	local ext = MIME_EXTENSIONS[mime] or "png"
-	local data_hash = vim.fn.sha256(image_data):sub(1, 12)
-	local filename = string.format("%s-%d-%s.%s", cell_id, image_index, data_hash, ext)
+	local data_hash = vim.fn.sha256(image_data)
+	local filename = data_hash .. "." .. ext
 	local path = cache_dir .. "/" .. filename
 
-	if not write_binary_file(path, file_content) then
+	if not vim.uv.fs_stat(path) and not write_binary_file(path, file_content) then
 		return nil, 0
 	end
 
@@ -463,7 +472,6 @@ function M.clear_images(state, cell_id)
 		for _, entry in ipairs(state.images[cell_id]) do
 			if entry.path then
 				image_cache[entry.path] = nil
-				pcall(vim.fn.delete, entry.path)
 			end
 			if entry.img and entry.placement_id then
 				pcall(Snacks.image.terminal.request, {
