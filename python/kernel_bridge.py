@@ -39,6 +39,7 @@ class KernelBridge:
         self.execution_count: int = 0
         self.pending_executions: Dict[str, Dict[str, Any]] = {}
         self.executions_lock = threading.Lock()
+        self.pause_iopub = threading.Event()
         self.iopub_thread: Optional[threading.Thread] = None
         self.stdin_thread: Optional[threading.Thread] = None
         self.pending_input_requests: Dict[str, Dict[str, Any]] = {}
@@ -124,7 +125,7 @@ class KernelBridge:
     def _start_iopub_listener(self):
         """Start a thread to listen for iopub messages."""
         def listener():
-            while self.running and self.kernel_client:
+            while self.running and self.kernel_client and not self.pause_iopub.is_set():
                 try:
                     msg = self.kernel_client.get_iopub_msg(timeout=0.5)
                     self._handle_iopub_message(msg)
@@ -374,8 +375,17 @@ class KernelBridge:
         """Restart the kernel."""
         if self.kernel_manager:
             try:
-                self.kernel_manager.restart_kernel()
-                self.kernel_client.wait_for_ready(timeout=30)
+                # wait_for_ready reads IOPub as well as shell. Give it the
+                # channel exclusively until the new kernel has answered.
+                self.pause_iopub.set()
+                if self.iopub_thread:
+                    self.iopub_thread.join()
+                try:
+                    self.kernel_manager.restart_kernel()
+                    self.kernel_client.wait_for_ready(timeout=30)
+                finally:
+                    self.pause_iopub.clear()
+                    self._start_iopub_listener()
                 self.execution_count = 0
                 with self.executions_lock:
                     self.pending_executions.clear()
