@@ -37,6 +37,7 @@ class KernelBridge:
         self.kernel_language: Optional[str] = None
         self.execution_count: int = 0
         self.pending_executions: Dict[str, Dict[str, Any]] = {}
+        self.executions_lock = threading.Lock()
         self.iopub_thread: Optional[threading.Thread] = None
         self.stdin_thread: Optional[threading.Thread] = None
         self.pending_input_requests: Dict[str, Dict[str, Any]] = {}
@@ -172,7 +173,8 @@ class KernelBridge:
         msg_id = parent_header.get("msg_id", "")
 
         # Find the cell this message belongs to
-        exec_info = self.pending_executions.get(msg_id, {})
+        with self.executions_lock:
+            exec_info = self.pending_executions.get(msg_id, {})
         cell_id = exec_info.get("cell_id")
 
         if msg_type == "status":
@@ -189,7 +191,8 @@ class KernelBridge:
             self.send_message(status)
             if execution_state == "idle":
                 # Execution is complete, drop tracking to prevent unbounded growth.
-                self.pending_executions.pop(msg_id, None)
+                with self.executions_lock:
+                    self.pending_executions.pop(msg_id, None)
                 self._clear_input_requests_for_msg(msg_id)
 
         elif msg_type == "stream":
@@ -255,7 +258,8 @@ class KernelBridge:
         parent_header = msg.get("parent_header", {})
         parent_msg_id = parent_header.get("msg_id", "")
 
-        exec_info = self.pending_executions.get(parent_msg_id, {})
+        with self.executions_lock:
+            exec_info = self.pending_executions.get(parent_msg_id, {})
         cell_id = exec_info.get("cell_id")
 
         request_id = uuid.uuid4().hex
@@ -288,12 +292,14 @@ class KernelBridge:
             return None
 
         try:
-            msg_id = self.kernel_client.execute(code, user_expressions=user_expressions or {})
-            self.pending_executions[msg_id] = {
-                "cell_id": cell_id,
-                "code": code,
-                "has_user_expressions": bool(user_expressions)
-            }
+            # A fast reply can reach either listener before execute() returns its ID.
+            with self.executions_lock:
+                msg_id = self.kernel_client.execute(code, user_expressions=user_expressions or {})
+                self.pending_executions[msg_id] = {
+                    "cell_id": cell_id,
+                    "code": code,
+                    "has_user_expressions": bool(user_expressions)
+                }
             self.send_message({
                 "type": "execute_request",
                 "cell_id": cell_id,
@@ -367,7 +373,8 @@ class KernelBridge:
                 self.kernel_manager.restart_kernel()
                 self.kernel_client.wait_for_ready(timeout=30)
                 self.execution_count = 0
-                self.pending_executions.clear()
+                with self.executions_lock:
+                    self.pending_executions.clear()
                 self.pending_input_requests.clear()
                 self.send_message({"type": "restarted"})
             except Exception as e:

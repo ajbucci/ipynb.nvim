@@ -11,6 +11,8 @@ import time
 import json
 import os
 import sys
+import threading
+from unittest.mock import Mock
 
 # Get the path to the bridge script
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -92,6 +94,42 @@ class KernelBridgeTest:
                     f"Bridge error while waiting for '{msg_type}': {msg.get('error', 'Unknown error')}"
                 )
         return None
+
+
+def test_fast_output_finds_requesting_cell():
+    sys.path.insert(0, os.path.dirname(BRIDGE_PATH))
+    try:
+        from kernel_bridge import KernelBridge
+    finally:
+        sys.path.pop(0)
+    bridge = KernelBridge()
+    messages = []
+    bridge.send_message = messages.append
+    receiving = threading.Event()
+    delivered = threading.Event()
+
+    def receive():
+        receiving.set()
+        bridge._handle_iopub_message({
+            "msg_type": "stream", "parent_header": {"msg_id": "request"},
+            "content": {"text": "first output", "name": "stdout"},
+        })
+        delivered.set()
+
+    listener = threading.Thread(target=receive)
+
+    def send(code, user_expressions):
+        listener.start()
+        assert receiving.wait(2)
+        delivered.wait(0.1)
+        return "request"
+
+    bridge.kernel_client = Mock()
+    bridge.kernel_client.execute.side_effect = send
+    bridge.execute("print(1)", "first-cell")
+    listener.join(2)
+    output, = [msg for msg in messages if msg["type"] == "output"]
+    assert output["cell_id"] == "first-cell", output
 
 
 def test_bridge_ready():
@@ -470,6 +508,7 @@ def test_restart():
 def run_all_tests():
     """Run all tests."""
     tests = [
+        test_fast_output_finds_requesting_cell,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,
