@@ -200,13 +200,15 @@ def test_execution_count():
         for i in range(2):
             bridge.send({
                 "action": "execute",
-                "code": f"x = {i}",
+                "code": "import time; time.sleep(0.05)",
                 "cell_id": f"cell-{i}"
             })
             # Wait for idle
             while True:
                 msg = bridge.read_message(timeout=10)
                 if msg and msg.get("type") == "status" and msg.get("state") == "idle":
+                    assert msg["cell_id"] == f"cell-{i}"
+                    assert msg["duration_ms"] >= 50
                     break
 
         # Execute a third time and check execution count

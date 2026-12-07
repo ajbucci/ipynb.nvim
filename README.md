@@ -95,6 +95,8 @@ The treesitter parser is automatically compiled on first load.
 
 - Execute a cell with `:NotebookExecuteCell` (default keymap: `<leader>kx`)
 
+The cell header shows elapsed seconds while the kernel runs the cell. When it finishes, the header shows the measured duration beside the execution count (for example, `[3] 1.25 s`). Timings are kept for the current notebook session.
+
 ### 5. View outputs
 
 - Outputs render inline as virtual lines below the cell

@@ -9,6 +9,52 @@ print('Running cell boundary tests')
 print(string.rep('=', 60))
 print('')
 
+h.run_test('completed_run_duration_appears_in_cell_header', function()
+  h.open_notebook('three_cells.ipynb')
+  local state = h.get_state()
+  local visuals = require('ipynb.visuals')
+  local function header()
+    local row = h.get_all_cell_ranges()[1].start
+    local ns = vim.api.nvim_get_namespaces().notebook_visuals
+    local marks = vim.api.nvim_buf_get_extmarks(state.facade_buf, ns, {row, 0}, {row, -1}, {details = true})
+    for _, mark in ipairs(marks) do
+      if mark[4].virt_text then
+        return table.concat(vim.tbl_map(function(part) return part[1] end, mark[4].virt_text))
+      end
+    end
+    error('Missing cell header')
+  end
+
+  state.cells[1].execution_count = 3
+  state.cells[1].execution_duration_ms = 1250
+  visuals.render_all(state)
+  assert(header():find('[3] 1.25 s', 1, true))
+  state.cells[1].execution_duration_ms = 12
+  visuals.render_all(state)
+  assert(header():find('[3] 12 ms', 1, true))
+  state.cells[1].execution_duration_ms = nil
+  visuals.render_all(state)
+  assert(not header():find('[3] ', 1, true))
+
+  h.enter_cell(2)
+  local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local cursor = vim.api.nvim_win_get_cursor(win)
+  local changed = vim.api.nvim_buf_get_changedtick(buf)
+  local mode = vim.api.nvim_get_mode().mode
+  local cell = state.cells[1]
+  state.kernel = { pending_cells = { [cell.id] = { started_ns = vim.uv.hrtime() - 2e9 } } }
+  cell.execution_state = 'busy'
+  visuals.render_all(state, { 1 }, true)
+  assert(header():find(' 2 s]', 1, true))
+  h.assert_eq(vim.api.nvim_get_current_win(), win)
+  h.assert_eq(vim.api.nvim_get_current_buf(), buf)
+  h.assert_eq(vim.api.nvim_get_mode().mode, mode)
+  assert(vim.deep_equal(vim.api.nvim_win_get_cursor(win), cursor))
+  h.assert_eq(vim.api.nvim_buf_get_changedtick(buf), changed)
+  state.kernel = nil
+  h.exit_cell()
+end)
+
 --------------------------------------------------------------------------------
 -- Test: Extmark positions after single cell edit
 -- Edit cell 2 of 3, adding lines.

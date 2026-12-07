@@ -17,6 +17,7 @@ local M = {}
 ---@field source string Cell content
 ---@field outputs Output[]|nil
 ---@field metadata table
+---@field execution_duration_ms number|nil Duration of the last completed run in this session
 ---@field execution_count number|nil
 ---@field execution_state string|nil Current execution state: "idle", "busy", "queued"
 ---@field namespace_state table|nil Kernel namespace state for variable tracking
@@ -296,6 +297,7 @@ function M.toggle_cell_type(state, cell_idx)
       cell.type = 'markdown'
       cell.outputs = nil
       cell.execution_count = nil
+      cell.execution_duration_ms = nil
     else
       cell.type = 'code'
       cell.outputs = {}
@@ -319,6 +321,7 @@ function M.set_cell_type(state, cell_idx, cell_type)
     else
       cell.outputs = nil
       cell.execution_count = nil
+      cell.execution_duration_ms = nil
     end
   end
 end

@@ -546,6 +546,7 @@ function M.clear_all_outputs(state)
   -- Clear execution counts
   for _, cell in ipairs(state.cells) do
     cell.execution_count = nil
+    cell.execution_duration_ms = nil
   end
 
   -- Re-render visuals

@@ -155,6 +155,7 @@ function M.sync_cells_from_facade(state)
       cell_data_by_id[cell.id] = {
         outputs = cell.outputs,
         execution_count = cell.execution_count,
+        execution_duration_ms = cell.execution_duration_ms,
         namespace_state = cell.namespace_state,
         execution_state = cell.execution_state,
         stream_state = cell._stream_state,
@@ -176,6 +177,7 @@ function M.sync_cells_from_facade(state)
       if new_cell.type == 'code' and old_cell.type == 'code' then
         new_cell.outputs = old_cell.outputs
         new_cell.execution_count = old_cell.execution_count
+        new_cell.execution_duration_ms = old_cell.execution_duration_ms
         new_cell.namespace_state = old_cell.namespace_state
         new_cell.execution_state = old_cell.execution_state
         new_cell._stream_state = old_cell._stream_state
@@ -196,6 +198,7 @@ function M.sync_cells_from_facade(state)
           if data then
             new_cell.outputs = data.outputs
             new_cell.execution_count = data.execution_count
+            new_cell.execution_duration_ms = data.execution_duration_ms
             new_cell.namespace_state = data.namespace_state
             new_cell.execution_state = data.execution_state
             new_cell._stream_state = data.stream_state

@@ -6,6 +6,7 @@ Communicates with Neovim via JSON over stdin/stdout.
 Uses jupyter_client to manage kernel connections.
 """
 
+from datetime import datetime
 import json
 import sys
 import threading
@@ -176,11 +177,16 @@ class KernelBridge:
 
         if msg_type == "status":
             execution_state = content.get("execution_state", "")
-            self.send_message({
-                "type": "status",
-                "state": execution_state,
-                "cell_id": cell_id
-            })
+            status = {"type": "status", "state": execution_state, "cell_id": cell_id}
+            timestamp = msg.get("header", {}).get("date")
+            if cell_id and isinstance(timestamp, datetime):
+                if execution_state == "busy":
+                    exec_info["started_at"] = timestamp
+                elif execution_state == "idle" and "started_at" in exec_info:
+                    duration = (timestamp - exec_info["started_at"]).total_seconds()
+                    if duration >= 0:
+                        status["duration_ms"] = round(duration * 1000)
+            self.send_message(status)
             if execution_state == "idle":
                 # Execution is complete, drop tracking to prevent unbounded growth.
                 self.pending_executions.pop(msg_id, None)

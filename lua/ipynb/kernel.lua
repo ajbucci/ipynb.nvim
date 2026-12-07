@@ -9,7 +9,7 @@ local M = {}
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
 ---@field execution_state string Current state: "idle", "busy", "starting"
----@field pending_cells table<string, {cell_id: string}> Cells waiting for execution
+---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 
@@ -77,20 +77,6 @@ local function close_input_prompt(state)
   end
 end
 
----Update a cell field and re-render visuals
----@param state NotebookState
----@param cell_idx number
----@param field string
----@param value any
-local function update_cell_field(state, cell_idx, field, value)
-  vim.schedule(function()
-    if state and state.cells and state.cells[cell_idx] then
-      state.cells[cell_idx][field] = value
-      require("ipynb.visuals").render_all(state)
-    end
-  end)
-end
-
 ---Rebuild the cell_id -> index cache for fast kernel message routing.
 ---@param state NotebookState
 local function rebuild_cell_index_map(state)
@@ -138,6 +124,47 @@ local function resolve_message_cell(state, msg)
   end
 
   return nil, nil
+end
+
+-- Only a running request needs a tick. Its pending entry expires on idle or reset.
+local function start_execution_clock(state, msg)
+  local kernel = state.kernel
+  local pending = kernel.pending_cells[msg.cell_id]
+  if not pending or pending.started_ns then
+    return
+  end
+  pending.started_ns = vim.uv.hrtime()
+  local function tick()
+    if state.kernel ~= kernel or not kernel.connected or kernel.pending_cells[msg.cell_id] ~= pending
+      or not vim.api.nvim_buf_is_loaded(state.facade_buf) then
+      return
+    end
+    local idx, cell = resolve_message_cell(state, msg)
+    if not cell or cell.type ~= "code" then
+      return
+    end
+    if vim.fn.bufwinid(state.facade_buf) ~= -1 then
+      require("ipynb.visuals").render_all(state, { idx }, true)
+    end
+    vim.defer_fn(tick, 1000)
+  end
+  vim.defer_fn(tick, 1000)
+end
+
+local function update_execution(state, msg)
+  vim.schedule(function()
+    local _, cell = resolve_message_cell(state, msg)
+    if not cell or cell.type ~= "code" then
+      return
+    end
+    if msg.type == "status" then
+      cell.execution_state = msg.state
+      cell.execution_duration_ms = msg.duration_ms
+    else
+      cell.execution_count = msg.execution_count
+    end
+    require("ipynb.visuals").render_all(state)
+  end)
 end
 
 ---Set the notebook language (updates metadata, treesitter, and LSP)
@@ -234,10 +261,10 @@ local function handle_message(state, msg)
 
   elseif msg_type == "status" then
     kernel.execution_state = msg.state or "idle"
-    local target_idx = resolve_message_cell(state, msg)
-    if target_idx then
-      update_cell_field(state, target_idx, "execution_state", msg.state)
+    if msg.state == "busy" and type(msg.cell_id) == "string" then
+      start_execution_clock(state, msg)
     end
+    update_execution(state, msg)
     if msg.state == "idle" then
       close_input_prompt(state)
       if msg.cell_id and type(msg.cell_id) == "string" then
@@ -268,9 +295,8 @@ local function handle_message(state, msg)
     end)
 
   elseif msg_type == "execute_input" then
-    local target_idx = resolve_message_cell(state, msg)
-    if target_idx and msg.execution_count then
-      update_cell_field(state, target_idx, "execution_count", msg.execution_count)
+    if msg.execution_count then
+      update_execution(state, msg)
     end
 
   elseif msg_type == "output" then
@@ -612,7 +638,8 @@ function M.execute(state, cell_idx)
 
   require("ipynb.output").clear_outputs(state, cell_idx)
 
-  cell.execution_state = "busy"
+  cell.execution_duration_ms = nil
+  cell.execution_state = "queued"
   state.kernel.pending_cells[cell.id] = {
     cell_id = cell.id,
   }
@@ -668,6 +695,7 @@ function M.restart(state, clear_outputs)
       require("ipynb.output").clear_all_outputs(state)
       for _, cell in ipairs(state.cells) do
         cell.execution_count = nil
+        cell.execution_duration_ms = nil
       end
       require("ipynb.visuals").render_all(state)
     end

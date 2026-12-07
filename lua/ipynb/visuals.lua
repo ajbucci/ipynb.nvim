@@ -335,15 +335,15 @@ local function display_width(str)
 end
 
 ---Build top border string and highlight segments
----@param cell_type string
----@param execution_count number|nil
----@param execution_state string|nil
+---@param cell Cell
 ---@param width number
 ---@param border_hl string Border highlight group
 ---@param language string|nil Language for code cells
 ---@param top_hint table|nil Optional type conversion hint {icon, key}
+---@param started_ns number|nil
 ---@return table[] Virtual text segments
-local function build_top_border(cell_type, execution_count, execution_state, width, border_hl, language, top_hint)
+local function build_top_border(cell, width, border_hl, language, top_hint, started_ns)
+  local cell_type, execution_count, execution_state = cell.type, cell.execution_count, cell.execution_state
   local icon = cell_icons[cell_type]
   local label_text = cell_type
 
@@ -372,7 +372,8 @@ local function build_top_border(cell_type, execution_count, execution_state, wid
   if cell_type == 'code' and execution_state and execution_state ~= 'idle' then
     local state_icon = exec_icons[execution_state] or ''
     if state_icon ~= '' then
-      local state_str = '[' .. state_icon .. ']'
+      local clock = started_ns and string.format(' %d s', (vim.uv.hrtime() - started_ns) / 1e9) or ''
+      local state_str = '[' .. state_icon .. clock .. ']'
       right_str = right_str .. state_str .. borders.horizontal
       table.insert(right_parts, {
         text = state_str,
@@ -385,6 +386,11 @@ local function build_top_border(cell_type, execution_count, execution_state, wid
   -- Add execution count for code cells
   if cell_type == 'code' and execution_count and execution_count ~= vim.NIL then
     local count_str = string.format('[%d]', execution_count)
+    local ms = cell.execution_duration_ms
+    if ms then
+      local elapsed = ms < 1000 and string.format('%d ms', ms) or string.format('%.2f s', ms / 1000)
+      count_str = count_str .. ' ' .. elapsed
+    end
     right_str = right_str .. count_str .. borders.horizontal
     table.insert(right_parts, { text = count_str, hl = 'IpynbExecCount' })
     table.insert(right_parts, { text = borders.horizontal, hl = border_hl })
@@ -515,7 +521,8 @@ end
 ---@param cell_idx number
 ---@param is_active boolean
 ---@param target_buf number|nil Optional target buffer (defaults to state.facade_buf)
-function M.render_cell(state, cell_idx, is_active, target_buf)
+---@param header_only boolean|nil
+function M.render_cell(state, cell_idx, is_active, target_buf, header_only)
   local cell = state.cells[cell_idx]
   local cells_mod = require('ipynb.cells')
   local start_line, end_line = cells_mod.get_cell_range(state, cell_idx)
@@ -538,7 +545,8 @@ function M.render_cell(state, cell_idx, is_active, target_buf)
     return
   end
 
-  local width = get_text_width()
+  local win = vim.fn.bufwinid(buf)
+  local width = get_text_width(win ~= -1 and win or nil)
 
   -- Choose highlights based on state:
   -- - Inactive: cursor not on this cell
@@ -575,8 +583,9 @@ function M.render_cell(state, cell_idx, is_active, target_buf)
   -- Conceal and replace start marker line with top border
   -- Priority 150 = higher than treesitter (100) to override syntax highlighting
   local top_hint = hints and hints.top_hint or nil
+  local pending = state.kernel and state.kernel.pending_cells and state.kernel.pending_cells[cell.id]
   local top_border_segments = build_top_border(
-    cell.type, cell.execution_count, cell.execution_state, width, border_hl, language, top_hint
+    cell, width, border_hl, language, top_hint, pending and pending.started_ns
   )
   vim.api.nvim_buf_set_extmark(buf, visual_ns, start_line, 0, {
     end_row = start_line,
@@ -589,6 +598,10 @@ function M.render_cell(state, cell_idx, is_active, target_buf)
     virt_text_pos = 'overlay',
     priority = 150,
   })
+
+  if header_only then
+    return
+  end
 
   -- Conceal and replace end marker line with bottom border
   local bottom_border_segments = build_bottom_border_with_hints(width, border_hl, hints)
@@ -617,12 +630,12 @@ end
 ---@param buf number Buffer handle
 ---@param state NotebookState
 ---@param cell_indices number[] Cell indices to clear
-local function clear_cells_extmarks(buf, state, cell_indices)
+local function clear_cells_extmarks(buf, state, cell_indices, header_only)
   local cells_mod = require('ipynb.cells')
   for _, idx in ipairs(cell_indices) do
     local start_line, end_line = cells_mod.get_cell_range(state, idx)
     if start_line and end_line then
-      vim.api.nvim_buf_clear_namespace(buf, visual_ns, start_line, end_line + 1)
+      vim.api.nvim_buf_clear_namespace(buf, visual_ns, start_line, (header_only and start_line or end_line) + 1)
     end
   end
 end
@@ -630,7 +643,8 @@ end
 ---Render all cells (full re-render, used for initial load and structural changes)
 ---@param state NotebookState
 ---@param cell_indices number[]|nil Optional list of cell indices to render (nil = all)
-function M.render_all(state, cell_indices)
+---@param header_only boolean|nil Refresh just the selected cells' top borders
+function M.render_all(state, cell_indices, header_only)
   local buf = state.facade_buf
   if not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -652,10 +666,10 @@ function M.render_all(state, cell_indices)
 
   if cell_indices then
     -- Selective render: only clear and render specified cells
-    clear_cells_extmarks(buf, state, cell_indices)
+    clear_cells_extmarks(buf, state, cell_indices, header_only)
     for _, i in ipairs(cell_indices) do
       if state.cells[i] then
-        M.render_cell(state, i, i == active_idx)
+        M.render_cell(state, i, i == active_idx, nil, header_only)
       end
     end
   else
