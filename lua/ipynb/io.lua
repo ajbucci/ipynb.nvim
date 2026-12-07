@@ -57,9 +57,9 @@ end
 ---(per JEP 62), repairing missing or duplicate IDs on read.
 ---@param path string Path to .ipynb file
 ---@return Cell[], table metadata, table<string, boolean> cell_ids
-function M.read_ipynb(path)
-  local content = vim.fn.readfile(path)
-  local json_str = table.concat(content, '\n')
+---@param json_str? string Contents already read by the caller
+function M.read_ipynb(path, json_str)
+  json_str = json_str or table.concat(vim.fn.readfile(path), '\n')
 
   local ok, notebook = pcall(vim.json.decode, json_str)
   if not ok then
@@ -206,6 +206,7 @@ function M.write_ipynb(path, cells, metadata)
   json_str = M.pretty_json(json_str)
 
   vim.fn.writefile(vim.split(json_str, '\n'), path)
+  return vim.fn.sha256(json_str .. '\n')
 end
 
 ---Convert cells to facade format with explicit start/end delimiters
@@ -299,11 +300,14 @@ end
 ---@param path string Path to .ipynb file
 function M.open_notebook(buf, path)
   local cells, metadata, cell_ids
+  local disk_hash
 
   -- Check if file exists
   if vim.fn.filereadable(path) == 1 then
     -- Read existing notebook
-    cells, metadata, cell_ids = M.read_ipynb(path)
+    local contents = table.concat(vim.fn.readfile(path, 'b'), '\n')
+    cells, metadata, cell_ids = M.read_ipynb(path, contents)
+    disk_hash = vim.fn.sha256(contents)
   else
     -- Create new empty notebook
     cells, metadata, cell_ids = M.create_empty_notebook()
@@ -312,6 +316,7 @@ function M.open_notebook(buf, path)
 
   -- Create state
   local state = state_mod.create(path)
+  state.disk_hash = disk_hash
   state.cells = cells
   state.metadata = metadata
   state.cell_ids = cell_ids
@@ -358,13 +363,23 @@ function M.save_notebook(buf, path)
 
   path = path or state.source_path
 
+  local source_file = vim.fn.fnamemodify(path, ':p') == vim.fn.fnamemodify(state.source_path, ':p')
+  if source_file and vim.v.cmdbang == 0 then
+    local current = vim.fn.filereadable(path) == 1
+      and vim.fn.sha256(table.concat(vim.fn.readfile(path, 'b'), '\n')) or nil
+    if current ~= state.disk_hash then
+      error('Notebook changed on disk. Reload it or use :write! to overwrite.')
+    end
+  end
+
   -- Sync cells from facade buffer
   local cells_mod = require('ipynb.cells')
   cells_mod.sync_cells_from_facade(state)
   cells_mod.place_markers(state)  -- Refresh extmarks after sync
 
   -- Write to file
-  M.write_ipynb(path, state.cells, state.metadata)
+  local hash = M.write_ipynb(path, state.cells, state.metadata)
+  if source_file then state.disk_hash = hash end
 
   -- Mark buffer as saved
   vim.bo[buf].modified = false
