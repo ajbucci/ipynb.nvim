@@ -18,4 +18,14 @@ h.run_test('ordinary write protects external notebook edits', function()
   vim.cmd.write()
 end)
 
+h.run_test('reload renders saved output only once', function()
+  local state = notebook()
+  state.cells[1].outputs = { { output_type = 'stream', name = 'stdout', text = 'hello' } }
+  require('ipynb.output').render_all(state)
+  vim.cmd.write()
+  vim.cmd('edit!')
+  local ns = api.nvim_get_namespaces().notebook_outputs
+  h.assert_eq(#api.nvim_buf_get_extmarks(state.facade_buf, ns, 0, -1, {}), 1)
+end)
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end
