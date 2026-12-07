@@ -333,6 +333,17 @@ function M.cleanup_shadow_write(state)
   state._shadow_write_pending = false
 end
 
+function M.remove(state)
+  M.cleanup_shadow_write(state)
+  if state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
+    vim.api.nvim_buf_delete(state.shadow_buf, { force = true })
+  end
+  if state.shadow_path and vim.fn.filereadable(state.shadow_path) == 1 then
+    vim.fn.delete(state.shadow_path)
+  end
+  state.shadow_buf, state.shadow_path = nil, nil
+end
+
 ---Sync a region of the shadow buffer after an edit
 ---@param state NotebookState
 ---@param start_line number 0-indexed start line in facade

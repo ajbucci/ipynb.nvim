@@ -216,17 +216,7 @@ function M.remove(buf)
       folding_mod.clear_cache(buf)
     end
 
-    -- Cleanup shadow buffer and temp file
-    local shadow_ok, shadow_mod = pcall(require, 'ipynb.lsp.shadow')
-    if shadow_ok then
-      shadow_mod.cleanup_shadow_write(state)
-    end
-    if state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
-      vim.api.nvim_buf_delete(state.shadow_buf, { force = true })
-    end
-    if state.shadow_path and vim.fn.filereadable(state.shadow_path) == 1 then
-      vim.fn.delete(state.shadow_path)
-    end
+    require('ipynb.lsp.shadow').remove(state)
     M.notebooks[buf] = nil
   end
 end

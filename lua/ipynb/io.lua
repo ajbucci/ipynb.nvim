@@ -368,6 +368,14 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   state.metadata = metadata
   state.cell_ids = cell_ids
 
+  local language = metadata.language_info and metadata.language_info.name or 'python'
+  vim.b[state.facade_buf].ipynb_language = language
+  if language ~= state.shadow_lang then
+    local shadow = require('ipynb.lsp.shadow')
+    shadow.remove(state)
+    shadow.create_shadow(state)
+  end
+
   -- :edit! unloads the buffer first, which detaches its highlighter.
   if not vim.treesitter.highlighter.active[state.facade_buf] then
     vim.treesitter.start(state.facade_buf, 'ipynb')

@@ -82,4 +82,16 @@ h.run_test('shutdown clears active indicators and live clocks', function()
   assert(next(state.kernel.pending_cells) == nil)
 end)
 
+h.run_test('reload updates the shadow language along with the notebook metadata', function()
+  local state, path = notebook()
+  local nb = vim.json.decode(table.concat(vim.fn.readfile(path), '\n'))
+  nb.metadata.language_info.name = 'julia'
+  vim.fn.writefile({ vim.json.encode(nb) }, path)
+  local old_path = state.shadow_path
+  vim.cmd('edit!')
+  h.assert_eq(vim.b[state.facade_buf].ipynb_language, 'julia')
+  h.assert_eq(vim.bo[state.shadow_buf].filetype, 'julia')
+  assert(state.shadow_path:match('%.jl$') and vim.fn.filereadable(old_path) == 0)
+end)
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end
