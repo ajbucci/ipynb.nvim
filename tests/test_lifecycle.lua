@@ -45,4 +45,14 @@ h.run_test('shadow requests use the resolved buffer path', function()
   h.assert_eq(state.shadow_path, api.nvim_buf_get_name(state.shadow_buf))
 end)
 
+h.run_test('which-key descriptions belong to the notebook buffer', function()
+  local saved, specs = package.loaded['which-key'], {}
+  package.loaded['which-key'] = { add = function(spec) table.insert(specs, spec) end }
+  local ok, state = pcall(notebook)
+  package.loaded['which-key'] = saved
+  assert(ok, state)
+  assert(#specs > 0)
+  for _, spec in ipairs(specs) do h.assert_eq(spec.buffer, state.facade_buf) end
+end)
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end
