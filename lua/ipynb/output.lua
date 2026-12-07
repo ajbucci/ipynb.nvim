@@ -56,6 +56,7 @@ end
 ---@param output Output
 function M.append_output(cell, output)
   cell.outputs = cell.outputs or {}
+  cell.outputs_unsaved = true
 
   if output.output_type ~= 'stream' then
     table.insert(cell.outputs, output)
@@ -273,6 +274,7 @@ end
 ---@param cell_idx number
 ---@param skip_image_render boolean|nil Unused, kept for API compatibility
 function M.render_outputs(state, cell_idx, skip_image_render)
+  if not vim.api.nvim_buf_is_loaded(state.facade_buf) then return end
   local cell = state.cells[cell_idx]
   if not cell.outputs or #cell.outputs == 0 then
     return
@@ -364,6 +366,7 @@ function M.clear_outputs(state, cell_idx)
 
   cell.outputs = {}
   cell._stream_state = nil
+  cell.outputs_unsaved = true
 end
 
 ---Clear all outputs
