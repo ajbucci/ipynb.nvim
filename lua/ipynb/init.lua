@@ -35,6 +35,19 @@ local function setup_treesitter()
   -- Register custom directive for dynamic language injection
   setup_injection_directive()
 
+  -- Register parser config with nvim-treesitter using local path
+  -- Use recommended User TSUpdate autocmd pattern for persistence across updates
+  vim.api.nvim_create_autocmd('User', {
+    pattern = 'TSUpdate',
+    callback = function()
+      require('nvim-treesitter.parsers').ipynb = {
+        install_info = {
+          path = parser_dir,
+        },
+      }
+    end,
+  })
+
   -- Check if parser is already compiled and available
   if parser_available() then
     return true
@@ -49,19 +62,6 @@ local function setup_treesitter()
     )
     return false
   end
-
-  -- Register parser config with nvim-treesitter using local path
-  -- Use recommended User TSUpdate autocmd pattern for persistence across updates
-  vim.api.nvim_create_autocmd('User', {
-    pattern = 'TSUpdate',
-    callback = function()
-      require('nvim-treesitter.parsers').ipynb = {
-        install_info = {
-          path = parser_dir,
-        },
-      }
-    end,
-  })
 
   -- Also register immediately for TSInstall to work now
   parsers.ipynb = {
